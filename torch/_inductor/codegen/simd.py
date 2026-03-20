@@ -39,7 +39,7 @@ from ..ir import IRNode, TritonTemplateBuffer
 from ..optimize_indexing import indexing_dtype_strength_reduction
 from ..runtime.hints import ReductionHint
 from ..runtime.runtime_utils import green_text, yellow_text
-from ..scheduler import BaseSchedulerNode, BaseScheduling, WhyNoFuse
+from ..scheduler import BaseSchedulerNode, BaseScheduling, WhyNoFuse, _get_numels, _find_main_body_group
 from ..utils import (
     get_dtype_size,
     IndentedBuffer,
@@ -159,17 +159,21 @@ class IterationRangesRoot(IterationRanges):
             node.cache_clear()
 
     def index_sym(self):
-        return sympy_index_symbol(f"{self.prefix}index")
+        # Use self.name rather than "{self.prefix}index" because trees may share same prefix
+        return self.symbol()
 
-    def lookup(self, divisor, length):
-        """
-        Lookup a given RangeTreeEntry, creating it if needed
-        """
+    def _pop_entry(self, entry):
+        V.kernel.range_tree_nodes.pop(entry.symbol())
+        self.var_list.remove(entry.symbol())
+        self.var_ranges.pop(entry.symbol())
+        self.nodes.pop(entry.expr)
+
+    def _basic_lookup(self, divisor, length):
+        """Create a basic IterationRangesEntry without induction variable elimination."""
         if V.graph.sizevars.statically_known_equals(divisor * length, self.numel):
             expr = FloorDiv(self.index_sym(), divisor)
         else:
             expr = ModularIndexing(self.index_sym(), divisor, length)
-
         if expr not in self.nodes:
             node = IterationRangesEntry(
                 f"{self.prefix}{next(V.kernel.iter_vars_count)}",
@@ -184,6 +188,60 @@ class IterationRangesRoot(IterationRanges):
             self.nodes[expr] = node
         return self.nodes[expr]
 
+    def lookup(self, divisor, length):
+        """
+        Lookup a given IterationRangesEntry, creating it if needed.
+        An IterationRangesEntry represents a loop variable defined by
+        indexing expression `self.index_sym() // divisor % length`.
+        """
+        if V.graph.sizevars.statically_known_equals(divisor * length, self.numel):
+            expr = FloorDiv(self.index_sym(), divisor)
+        else:
+            expr = ModularIndexing(self.index_sym(), divisor, length)
+
+        # Induction Variable Elimination: expr -> linear combination of basic variables
+        _derived_indexing = getattr(self, '_derived_indexing', {})
+        if expr in _derived_indexing:
+            return _derived_indexing[expr]
+
+        if expr not in self.nodes:
+            for entry in self.nodes.values():
+                if entry.divisor != divisor:
+                    continue
+                # divisor matches -> at the same loop level (by inside out order)
+                if length < entry.length:
+                    # the target should be a basic variable with finer grained range
+                    assert V.graph.sizevars.statically_known_multiple_of(entry.length, length), f"{entry} cannot be decomposed by {length}"
+                    this_entry = self._basic_lookup(divisor, length)
+                    upper_entry = self.lookup(divisor * length, entry.length // length)
+                    new_expr = this_entry.symbol() + length * upper_entry.symbol()
+                    self.var_ranges[new_expr] = self.var_ranges[entry.symbol()]
+                    self._pop_entry(entry)
+                    _derived_indexing[entry.expr] = new_expr
+                    for texpr in _derived_indexing:
+                        derivation = _derived_indexing[texpr]
+                        if entry.symbol() in derivation.free_symbols:
+                            _derived_indexing[texpr] = sympy_subs(derivation, {entry.symbol(): new_expr})
+                    # populate var_ranges
+                    for vexpr in [x for x in self.var_ranges if entry.symbol() in x.free_symbols]:
+                        new_vexpr = sympy_subs(vexpr, {entry.symbol(): new_expr})
+                        self.var_ranges[new_vexpr] = self.var_ranges.pop(vexpr)
+                        coeff = sorted(new_vexpr.as_coefficients_dict().values())
+                        subexpr = sympy.S.Zero
+                        for term, trange in zip(new_vexpr.as_ordered_terms(), coeff[1:]):
+                            subexpr += term
+                            assert subexpr not in self.var_ranges or self.var_ranges[subexpr] == trange
+                            self.var_ranges[subexpr] = trange
+                    setattr(self, '_derived_indexing', _derived_indexing)
+                    return this_entry
+                # target variable is an induction variable -> factor the current expression
+                assert length > entry.length
+                upper_entry = self.lookup(divisor * entry.length, length)
+                new_expr = (entry.symbol() + entry.length * (upper_entry.symbol() if isinstance(upper_entry, IterationRangesEntry) else upper_entry))
+                return new_expr
+
+        return self._basic_lookup(divisor, length)
+
     def construct_entries(self, lengths: List[sympy.Expr]):
         divisor = sympy.Integer(1)
         itervars = []
@@ -193,7 +251,8 @@ class IterationRangesRoot(IterationRanges):
         return list(reversed(itervars))
 
     def construct(self, lengths: List[sympy.Expr]):
-        return [e.symbol() for e in self.construct_entries(lengths)]
+        # construct_entries may return linear combinations (not just IterationRangesEntry)
+        return [e.symbol() if isinstance(e, IterationRangesEntry) else e for e in self.construct_entries(lengths)]
 
     def vars_and_sizes(self, index: sympy.Expr):
         """Figure out vars from this tree used in index"""
@@ -503,14 +562,14 @@ class SIMDKernel(Kernel):
                 # calling codegen_body() will flush all the pending buffers
                 # and write out a reduction loop
                 self.codegen_body()
-            self.inside_reduction = False
+            self.inside_reduction |= self.range_trees[-1].is_loop
             try:
                 yield
                 if should_flush:
                     # flush out any code before opening the next loop
                     self.codegen_body()
             finally:
-                self.inside_reduction = True
+                self.inside_reduction |= self.range_trees[-1].is_loop
 
         return ctx()
 
@@ -525,13 +584,25 @@ class SIMDKernel(Kernel):
     def _split_iteration_ranges(
         groups: Iterable[sympy.Expr], lengths: Sequence[Sequence[sympy.Expr]]
     ):
+        """
+        Re-group operation `lengths` into kernel `groups`.
+        Handles out-of-range sizes in add_range.
+        """
         sv = V.graph.sizevars
-        new_ranges: List[List[sympy.Expr]] = [[] for _ in groups]
+        new_ranges: List[List[sympy.Expr]] = []
         remaining = [sv.simplify(g) for g in groups]
         var_count = itertools.count()
 
         def add_range(i, expr):
+            """Consume i-th group by expr"""
+            nonlocal current_group
             expr = sv.simplify(expr)
+            if i == len(new_ranges):
+                new_ranges.append([])
+            if i >= len(remaining):
+                new_ranges[i].append(expr)
+                current_group += 1
+                return next(var_count)
             if not sv.statically_known_multiple_of(remaining[i], expr):
                 raise CantSplit
             # guard on the last item out
@@ -560,10 +631,10 @@ class SIMDKernel(Kernel):
                     # scroll to next group with remaining elements
                     current_group += 1
 
-                if current_group + 1 < len(remaining) and sv.statically_known_gt(
+                if current_group < len(remaining) and sv.statically_known_gt(
                     size, remaining[current_group]
                 ):
-                    # need to break size in two
+                    # need to break size in two groups
                     if not sv.statically_known_multiple_of(
                         size, remaining[current_group]
                     ):
@@ -577,15 +648,16 @@ class SIMDKernel(Kernel):
                             add_range(current_group + 1, size2),
                         )
                     )
-                else:
+                else:  # consume the size
                     return_getters.append(
                         operator.itemgetter(add_range(current_group, size))
                     )
+
             return_getters_groups.append(return_getters)
 
         assert all(
-            V.graph.sizevars.size_hint(s) == 1 for s in remaining
-        ), f"failed to set ranges {remaining} {lengths}"
+            V.graph.sizevars.size_hint(s) == 1 for s in remaining[:current_group + 1]
+        ), f"failed to set ranges {remaining} {lengths} {groups} {current_group}"
 
         return new_ranges, return_getters_groups
 
@@ -611,22 +683,74 @@ class SIMDKernel(Kernel):
 
         This function matches and resplits lengths to the groups of
         this kernel to enable tiled + non-tiled fusions.
+        Applies block hints and adapts rnumel to the current lengths.
         """
-        groups = [rt.numel for rt in self.range_trees]
-        if not self.inside_reduction:
-            groups[-1] = sympy.Integer(1)
+        from .triton import push_code, pop_code, handle_one_shot_ranges
+
+        groups = [sympy.Integer(1) if (not self.inside_reduction and rt.is_loop) else rt.numel
+                  for rt in self.range_trees]
 
         if len(lengths) == len(self.range_trees) and all(
             V.graph.sizevars.simplify(sympy_product(x) - g) == 0
             for x, g in zip(lengths, groups)
         ):
-            return self.set_ranges(*lengths)
+            itervars = self.set_ranges(*lengths)
+            handle_one_shot_ranges(self, itervars)
+            fusion_log.debug(f"{lengths} {itervars}")
+            return itervars
+
+        # Filter out trivial trees
+        self.range_trees = [tree for tree in self.range_trees if tree.numel != 1 or not tree.grid_dim is not None]
+        groups = [sympy.Integer(1) if (not self.inside_reduction and rt.is_loop) else
+                  rt.numel for rt in self.range_trees]
 
         new_ranges, return_getters_groups = self._split_iteration_ranges(
             groups, lengths
         )
+
+        last_tree = self.range_trees[-1]
+        rnumels = [rt.numel for rt in self.range_trees if rt.is_loop or rt.grid_dim is None]
+        new_rnumels = new_ranges[len(groups) - len(rnumels):]
+        new_rnumels = list(itertools.chain.from_iterable(new_rnumels))
+        if len(new_rnumels) > len(rnumels):
+            assert new_rnumels[:len(rnumels)] == rnumels, f"range hierarchy mismatch: {rnumels} {new_rnumels}"
+            for i, rnumel in enumerate(new_rnumels[len(rnumels):]):
+                is_loop = rnumel != 1 and not self.persistent_reduction and rnumel > 128
+                if is_loop:
+                    code_buffer = push_code(self)
+                    if self.range_trees:
+                        setattr(self.range_trees[-1], 'code_buffer', code_buffer)
+                new_tree = IterationRangesRoot(
+                    name=f"rindex{(len(rnumels) + i) or ''}",
+                    numel=rnumel,
+                    prefix='r',
+                    index=len(self.range_trees),
+                    kernel=self,
+                    pid_cache=last_tree.pid_cache,
+                    is_loop=is_loop,
+                    tensor_dim=(last_tree.tensor_dim + i + 1) if rnumel != 1 else None,
+                    grid_dim=None,
+                    has_zdim=last_tree.has_zdim,
+                )
+                self.range_trees.append(new_tree)
+        elif len(new_rnumels) < len(rnumels):
+            assert rnumels[:len(new_rnumels)] == new_rnumels, f"range hierarchy mismatch: {rnumels} {new_rnumels}"
+            for _ in rnumels[len(new_rnumels):]:
+                last_tree = self.range_trees.pop()
+                if last_tree.is_loop:
+                    if hasattr(self, '_buffer_stack'):
+                        pop_code(self)
+        else:
+            assert rnumels == new_rnumels, f"may need another reduction {rnumels} {new_rnumels}"
+        if len(new_rnumels):
+            self.numels[-1] = self.range_trees[-1].numel
+        self.inside_reduction |= self.numels[-1] != 1
+
         itervars = list(itertools.chain.from_iterable(self.set_ranges(*new_ranges)))
-        return [[fn(itervars) for fn in fns] for fns in return_getters_groups]
+        itervars = [[fn(itervars) for fn in fns] for fns in return_getters_groups]
+        handle_one_shot_ranges(self, itervars)
+        fusion_log.debug(f"{lengths} {itervars}")
+        return itervars
 
     def is_indirect_indexing(self, index: sympy.Expr):
         # tmpX  means indirect indexing
@@ -1067,20 +1191,58 @@ class SIMDScheduling(BaseScheduling):
         done: OrderedSet[scheduler.BaseSchedulerNode] = OrderedSet()
         # Writes with a reduced shape, meaning they are only present once the
         # reduction loop has ended
-        not_ready_yet_nodes: OrderedSet[str] = OrderedSet()
+        not_ready_yet_nodes = [OrderedSet[str]()]
+        rnumels = [rnumel] if rnumel != 1 else []  # stack of reduction ranges
+        EnableReduction.context = [rnumels]  # a log of rnumels history
+
+        one_shot_range = {}
+        for n in itertools.chain(node.get_nodes() for node in nodes):
+            for prefix, size in getattr(n, 'one_shot', {}).items():
+                if prefix in one_shot_range:
+                    assert size == one_shot_range[prefix], f"{prefix}: {size}/{one_shot_range[prefix]}"
+                    continue
+                one_shot_range[prefix] = size
 
         def fits_in_main_body(n):
-            _, (node_numel, node_rnumel) = n.group
-            return (node_numel == numel and node_rnumel == rnumel) or (
-                node_numel == numel * rnumel and node_rnumel == 1
-            )
-
-        def fits_outside_reduction(n):
-            _, (node_numel, node_rnumel) = n.group
-            return node_numel == numel and node_rnumel == 1 and rnumel != 1
+            node_numel, node_rnumel = _get_numels(n)
+            return node_numel % numel == 0
 
         def schedule_node_in_loop(n):
-            done.add(n)
+            nonlocal numel, rnumel, rnumels
+
+            nlevels = requires_closing_previous_reduction(node)
+            for _ in range(nlevels):
+                assert not (node_schedule and node_schedule[-1] in (EnableReduction, DisableReduction)), f"reduction enabled/disabled with noop {node_schedule}"
+                node_schedule.append(DisableReduction)
+                not_ready_yet_nodes.pop()
+                rnumels.pop()
+
+            ranges = n.get_ranges(one_shot_range)
+            (new_numels, *new_rnumels), _ = self.kernel_type._split_iteration_ranges([numel, *rnumels], ranges)
+            new_numel = sympy_product(new_numels)
+            new_rnumels = list(rnumel for rnumel in itertools.chain.from_iterable(new_rnumels) if rnumel != 1)
+            assert numel == new_numel, f"{new_numel} (expect {numel})"
+            if len(new_rnumels) > len(rnumels):
+                assert new_rnumels[:len(rnumels)] == rnumels, f"fits_outside_reduction: {rnumels} {new_rnumels}"
+                for rnumel in new_rnumels[len(rnumels):]:
+                    if rnumel != 1:
+                        node_schedule.append(EnableReduction)
+                        not_ready_yet_nodes.append(OrderedSet())
+                        break  # mark once even for multiple levels
+                EnableReduction.context.append(new_rnumels)
+            elif len(new_rnumels) < len(rnumels):
+                assert rnumels[:len(new_rnumels)] == new_rnumels, f"fits_outside_reduction: {rnumels} {new_rnumels}"
+                for rnumel in reversed(rnumels[len(new_rnumels):]):
+                    if rnumel != 1:
+                        node_schedule.append(DisableReduction)
+                        not_ready_yet_nodes.pop()
+                        break  # mark once even for multiple levels
+                EnableReduction.context.append(new_rnumels)
+            else:
+                assert rnumels == new_rnumels, f"may need another reduction {rnumels} {new_rnumels}"
+            rnumels = new_rnumels
+            rnumel = rnumels[-1] if len(rnumels) else 1
+
             node_schedule.append(n)
             # A scan is modelled as a reduction in the scheduler but has a
             # full sized output that can be used inside the loop body
@@ -1090,42 +1252,23 @@ class SIMDScheduling(BaseScheduling):
                 and isinstance(n.node, ir.ComputedBuffer)
                 and not isinstance(n.node.data, ir.Scan)
             ):
-                not_ready_yet_nodes.add(n.get_name())
+                not_ready_yet_nodes[-1].add(n.get_name())
 
-        @contextlib.contextmanager
-        def end_current_reduction_loop():
-            if node_schedule and node_schedule[-1] is EnableReduction:
-                node_schedule.pop()
-            else:
-                node_schedule.append(DisableReduction)
-            yield
-            node_schedule.append(EnableReduction)
-            not_ready_yet_nodes.clear()
+        def requires_closing_previous_reduction(node):
+            for i, nryn in enumerate(reversed(not_ready_yet_nodes)):
+                if not_ready_yet_ancestors := nryn & node.ancestors:
+                    if node.is_reduction() and all(node.scheduler.name_to_node[n].is_reduction() for n in not_ready_yet_ancestors):
+                        continue  # fused dependent reduction does not require closing previous reduction
+                    return i + 1  # number of levels to pop
+            return 0
 
-        def requires_closing_previous_reduction(node, node_schedule):
-            if rnumel == 1:
-                return False
-            if not not_ready_yet_nodes & node.ancestors:
-                return False
-            assert node_schedule and not isinstance(
-                node_schedule[-1], (EnableReduction, DisableReduction)
-            )
-            return bool(not_ready_yet_nodes)
-
-        for index, node in enumerate(nodes):
+        for node in nodes:
             if node in done:
                 continue
             done.add(node)
 
             if fits_in_main_body(node):
-                if requires_closing_previous_reduction(node, node_schedule):
-                    with end_current_reduction_loop():
-                        pass  # need to start a new reduction loop
-
                 schedule_node_in_loop(node)
-            elif fits_outside_reduction(node):
-                with end_current_reduction_loop():
-                    node_schedule.append(node)
             else:
                 raise NotImplementedError(
                     f"unexpected group: ({numel}, {rnumel}) != {node.group[1]}"
@@ -1142,9 +1285,9 @@ class SIMDScheduling(BaseScheduling):
 
         nodes: List[scheduler.SchedulerNode] = node.get_nodes()  # type: ignore[assignment]
 
-        _, (numel, rnumel) = max(nodes, key=lambda x: int(x.is_reduction())).group
-
+        numel, rnumel = _find_main_body_group(nodes)
         node_schedule = self.generate_node_schedule(nodes, numel, rnumel)
+
         buf_accesses = collections.defaultdict(list)
         for node in nodes:
             for access in node.read_writes.reads | node.read_writes.writes:
@@ -1213,22 +1356,10 @@ class SIMDScheduling(BaseScheduling):
             buffer_names.update(node.get_buffer_names())
             buffer_names.update(node.used_buffer_names())
 
-        # Get buffers objects
+        # Buffers may be removed later; check separately
+        buffers: List = []
 
-        def _get_buffer(name: str) -> Union[ir.Buffer, ir.TensorBox]:
-            buf = V.graph.get_buffer(name)
-            if buf is None:
-                raise RuntimeError(f"Failed to find buffer matching name {name}")
-            return buf
-
-        buffers = [V.graph.get_buffer(name) for name in buffer_names]
-
-        # In theory we can separately check xnumel and rnumel are <= int_max
-        # but some indexers do use the full linear index so we need to be
-        # conservative here.
-        total_numel = numel * reduction_numel
-
-        if SIMDScheduling.can_use_32bit_indexing(total_numel, buffers):
+        if SIMDScheduling.can_use_32bit_indexing(numel, buffers) and SIMDScheduling.can_use_32bit_indexing(reduction_numel, buffers):
             return cls.int32_type
         return cls.int64_type
 
@@ -1776,6 +1907,25 @@ class SIMDScheduling(BaseScheduling):
     def ready_to_flush(self) -> bool:
         return False
 
+    def create_kernel(self, kernel_type, nodes):
+        """Create a kernel with proper scheduling."""
+        numel, rnumel = _find_main_body_group(nodes)
+        node_schedule = self.generate_node_schedule(nodes, numel, rnumel)
+
+        tiled_groups = self.select_tiling(node_schedule, numel, rnumel)
+        reduction_hint_val, mutations, index_dtype = self.get_kernel_args(
+            node_schedule, numel, rnumel
+        )
+
+        kernel = kernel_type(
+            *tiled_groups,
+            reduction_hint=reduction_hint_val,
+            mutations=mutations,
+            index_dtype=index_dtype,
+        )
+
+        return node_schedule, kernel
+
     def generate_kernel_code_from_nodes(self, nodes, benchmark_kernel=False):
         @dataclasses.dataclass
         class LastUsageHolder:
@@ -1792,20 +1942,7 @@ class SIMDScheduling(BaseScheduling):
             n.last_usage = OrderedSet()
 
         if not nodes[0].is_template():
-            _, (numel, rnumel) = max(nodes, key=lambda x: int(x.is_reduction())).group
-            node_schedule = self.generate_node_schedule(nodes, numel, rnumel)
-
-            tiled_groups = self.select_tiling(node_schedule, numel, rnumel)
-            reduction_hint_val, mutations, index_dtype = self.get_kernel_args(
-                node_schedule, numel, rnumel
-            )
-
-            kernel = self.kernel_type(
-                *tiled_groups,
-                reduction_hint=reduction_hint_val,
-                mutations=mutations,
-                index_dtype=index_dtype,
-            )
+            node_schedule, kernel = self.create_kernel(self.kernel_type, nodes)
 
             self.codegen_node_schedule_with_kernel(node_schedule, kernel)
             with config.patch(

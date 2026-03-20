@@ -1278,17 +1278,12 @@ class TritonKernel(SIMDKernel):
         return TRITON_MAX_BLOCK[tree.prefix.upper()]
 
     def _codegen_range_tree(self):
-        """Perform actual range tree codegen. Called after finalize_indexing."""
+        """Perform actual range tree codegen. Called after finalize_indexing.
+        rbase generation is now handled in codegen_body for proper loop nesting."""
         for tree in self.range_trees:
             # reduction indexing goes inside a loop
             if not tree.is_loop:
                 self.iteration_ranges_codegen_header(tree, self.body)
-        if self.inside_reduction and self.range_trees[-1].is_loop:
-            # workaround for this issue:
-            # https://gist.github.com/jansel/6527126f781559095c5531f98a4235a7
-            self.body.writeline(
-                f"rbase = {self.iteration_ranges_ranges_code(self.range_trees[-1])}"
-            )
 
     def codegen_range_tree(self):
         """Delay range tree codegen until finalize_indexing, when block hierarchy is known."""
@@ -1853,19 +1848,30 @@ class TritonKernel(SIMDKernel):
         self.cse.generate(buffer, line, assignment=False)
 
     def get_load_buffer(self, indexing):
+        context = self
+        # Hoist loads to outer buffer when possible
+        if buffer_stack := getattr(self, '_buffer_stack', []):
+            loop_level = 0
+            for var in indexing.index.free_symbols:
+                if _is_one_shot(var, self):
+                    continue
+                tree = self.range_tree_nodes[var].root
+                loop_level = max(loop_level, _loop_level(tree, self))
+            if loop_level < len(buffer_stack):
+                context = buffer_stack[loop_level]
+
         if indexing.has_indirect() or indexing.has_tmpmask():
             # Masked loads must come after the mask is computed
             return self.compute
         elif (
             self.inside_reduction
-            and self.range_trees[-1].is_loop
             and not indexing.has_rindex()
         ):
             # can lift a common load outside of reduction loop
             # One exception is when this is an indirect_load.
-            return self.body
+            return context.body
         else:
-            return self.loads
+            return context.loads
 
     def load(self, name: str, index: sympy.Expr):
         var = self.args.input(name)
@@ -2830,7 +2836,8 @@ class TritonKernel(SIMDKernel):
         For pointwise kernels, this is called just once at the end.
 
         For reduction kernels, this generates a loop over the reduction
-        axis.
+        axis. Supports multi-level reduction nesting with dynamic
+        block/numel symbols.
         """
         if not (
             self.indexing_code
@@ -2842,7 +2849,15 @@ class TritonKernel(SIMDKernel):
             return
 
         if self.inside_reduction and self.range_trees[-1].is_loop:
-            self.body.writeline("for roffset in range(0, rnumel, RBLOCK):")
+            prefix, suffix = self.range_trees[-1].name.split('index')
+            block = f'{prefix.upper()}BLOCK{suffix}'
+            constexprs = getattr(self.args, 'constexprs', {})
+            constexprs[block] = self.range_trees[-1].numel
+            setattr(self.args, 'constexprs', constexprs)
+            self.body.writeline(
+                f"{prefix}base{suffix} = {self.iteration_ranges_ranges_code(self.range_trees[-1], block_size=f'{prefix.upper()}BLOCK{suffix}')}"
+            )
+            self.body.writeline(f"for {prefix}offset{suffix} in range(0, {self.range_trees[-1].numel}, {prefix.upper()}BLOCK{suffix}):")
             with self.body.indent():
                 # last range tree is always reduction
                 self.iteration_ranges_codegen_header(self.range_trees[-1], self.body)
@@ -3401,9 +3416,32 @@ class TritonKernel(SIMDKernel):
         return V.graph.sizevars.statically_known_multiple_of(tree.numel, max_block)
 
     def filter_masks(self, mask_vars):
+        masks = OrderedSet(f"{tree.prefix}mask" for tree in self.range_trees)
+        if mask_vars != masks:
+            # Original behavior when masks don't match expected pattern
+            for tree in self.range_trees:
+                if self._has_constant_mask(tree):
+                    mask_vars.discard(f"{tree.prefix}mask")
+            return
+        mask_vars.clear()
+        ndims = self.triton_tensor_ndim()
         for tree in self.range_trees:
             if self._has_constant_mask(tree):
-                mask_vars.discard(f"{tree.prefix}mask")
+                continue
+            if tree.tensor_dim is not None:
+                sizes = ["None"] * ndims
+                sizes[tree.tensor_dim] = ":"
+                size_suffix = f"[{', '.join(sizes)}]"
+            else:
+                size_suffix = ''
+            if len(tree.var_list) > 1:
+                for var in tree.var_list:
+                    if block_meta := getattr(tree, 'block_meta', None):
+                        if block_meta.var_to_block(var).block == 1:
+                            continue
+                    mask_vars.add(f"{tree.prefix}mask{var.name[1:]}{size_suffix}")
+                continue
+            mask_vars.add(f"{tree.prefix}mask{tree.name.split('index')[-1]}{size_suffix}")
 
     def iteration_ranges_codegen_header(
         self,
@@ -4171,3 +4209,119 @@ class TritonScheduling(SIMDScheduling):
         V.graph.removed_buffers = removed_buffers_orig
         V.graph.inplaced_to_remove = inplaced_to_remove_orig
         return total_ms, total_clone_ms, file_list
+
+
+# --- Kernel Fusion Infrastructure ---
+
+@dataclasses.dataclass
+class TritonCodeGenBuffer:
+    """Snapshot of TritonKernel code buffers for push/pop during multi-level reduction."""
+    body: IndentedBuffer
+    indexing_code: IndentedBuffer
+    loads: IndentedBuffer
+    compute: IndentedBuffer
+    stores: IndentedBuffer
+    suffix: IndentedBuffer
+
+
+def push_code(kernel):
+    """Save current code buffers and start fresh ones for nested reduction."""
+    buffer_stack = getattr(kernel, '_buffer_stack', [])
+    cache = TritonCodeGenBuffer(
+        kernel.body,
+        kernel.indexing_code,
+        kernel.loads,
+        kernel.compute,
+        kernel.stores,
+        kernel.suffix,
+    )
+    buffer_stack.append(cache)
+    setattr(kernel, '_buffer_stack', buffer_stack)
+    kernel.body = IndentedBuffer()
+    kernel.indexing_code = IndentedBuffer()
+    kernel.loads = IndentedBuffer()
+    kernel.compute = IndentedBuffer()
+    kernel.stores = IndentedBuffer()
+    kernel.suffix = IndentedBuffer()
+    return cache
+
+
+def pop_code(kernel):
+    """Restore previous code buffers after nested reduction codegen."""
+    assert not (
+        kernel.indexing_code
+        or kernel.loads
+        or kernel.stores
+        or kernel.compute
+        or kernel.suffix
+    ), "unflushed code"
+    assert getattr(kernel, '_buffer_stack', []), "empty stack"
+    cache = getattr(kernel, '_buffer_stack').pop()
+    kernel.indexing_code = cache.indexing_code
+    kernel.loads = cache.loads
+    kernel.loads.splice(kernel.body)
+    kernel.compute = cache.compute
+    kernel.stores = cache.stores
+    kernel.suffix = cache.suffix
+    kernel.body = cache.body
+    return cache
+
+
+def _loop_level(tree, kernel):
+    """Get the nesting level of a range tree within the kernel."""
+    return sum(t.is_loop for t in kernel.range_trees[:kernel.range_trees.index(tree)]) + (1 if tree.is_loop else 0)
+
+
+def lookup_one_shot_var(tree, length):
+    """Create or look up a one-shot range variable on a range tree."""
+    one_shot_ranges = getattr(tree, 'one_shot', {})
+    if length in one_shot_ranges:
+        return one_shot_ranges[length]
+    var = sympy_index_symbol(f"{tree.prefix}{next(tree.kernel.iter_vars_count)}")
+    node = IterationRangesEntry(
+        var.name,
+        sympy.Integer(1),
+        length,
+        var,
+        tree,
+    )
+    tree.kernel.range_tree_nodes[node.symbol()] = node
+    one_shot_ranges[length] = var
+    setattr(tree, 'one_shot', one_shot_ranges)
+    if not tree.is_loop:
+        tree.var_ranges[var] = length
+    return var
+
+
+def set_one_shot_ranges(kernel, vars_list, one_shot_ranges):
+    """Set one-shot ranges on range trees based on node metadata."""
+    processed = set()
+    tree_lo = sympy.Integer(1)
+    tree_hi = tree_lo
+    for itree, tree in enumerate(kernel.range_trees):
+        tree_hi *= tree.numel
+        for prefix, size in one_shot_ranges.items():
+            if prefix in processed:
+                continue
+            if prefix > tree_hi:
+                continue
+            one_shot_var = lookup_one_shot_var(tree, size)
+            vars_list[itree].append(one_shot_var)
+            if treex := getattr(tree, 'block_meta', None):
+                for i, ran9e in enumerate(treex.ranges):
+                    if tree_lo == prefix:
+                        break
+                    tree_lo *= ran9e.dense_numel
+                assert tree_lo == prefix
+                treex.insert_range(i, numel=sympy.Integer(1), stride=ran9e.stride, var_list=[one_shot_var])
+            processed.add(prefix)
+        tree_lo = tree_hi
+
+
+def handle_one_shot_ranges(kernel, itervars):
+    """Handle node-level one-shot ranges."""
+    for tree in kernel.range_trees:
+        if treex := getattr(tree, 'block_meta', None):
+            treex.ranges = [r for r in treex.ranges if r.numel != 1]
+    if one_shot_ranges := getattr(kernel.current_node, 'one_shot', {}):
+        set_one_shot_ranges(kernel, itervars, one_shot_ranges)

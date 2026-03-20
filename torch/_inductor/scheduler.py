@@ -940,8 +940,25 @@ class SchedulerNode(BaseSchedulerNode):
 
         return "\n".join(lines)
 
-    def get_ranges(self) -> Sequence[Sequence[sympy.Expr]]:
-        return self._sizes
+    def get_ranges(self, one_shot_ranges=None):
+        ranges, rranges = self._sizes
+        if one_shot_ranges is None:
+            one_shot_ranges = {}
+        one_shot_ranges.update(getattr(self, 'one_shot', {}))
+        if not one_shot_ranges:
+            return ranges, rranges
+        active_one_shot_ranges = {}
+        prefix = sympy.Integer(1)
+        non_trivial_ranges = []
+        for ran9e in ranges:
+            if prefix in one_shot_ranges and ran9e == one_shot_ranges[prefix]:
+                active_one_shot_ranges[prefix] = ran9e
+                prefix *= ran9e
+                continue
+            prefix *= ran9e
+            non_trivial_ranges.append(ran9e)
+        self.one_shot = active_one_shot_ranges
+        return non_trivial_ranges, rranges
 
     def is_reduction(self) -> bool:
         assert isinstance(
@@ -1086,6 +1103,31 @@ def init_group_node(
     }
 
 
+def _get_numels(node: SchedulerNode):
+    """Dynamically compute numels from _sizes instead of group[1]."""
+    sizes, rsizes = node._sizes
+    one_shot_ranges = getattr(node, 'one_shot', {})
+    numel = sympy.Integer(1)
+    for s in sizes:
+        if numel in one_shot_ranges:
+            assert one_shot_ranges[numel] == s
+            continue
+        numel *= s
+    rnumel = sympy_product(rsizes)
+    return numel, rnumel
+
+
+def _find_main_body_group(nodes):
+    """Find the common (numel, rnumel) group for a set of fused nodes."""
+    assert nodes
+    common_numel = min(_get_numels(n)[0] for n in nodes)
+    common_rnumel = min(
+        [r for x, r in [_get_numels(n) for n in nodes] if x == common_numel and r != 1]
+        or [1]
+    )
+    return common_numel, common_rnumel
+
+
 class FusedSchedulerNode(BaseSchedulerNode):
     """
     This is a "fake" scheduler node that represents a group of scheduler nodes
@@ -1146,7 +1188,10 @@ class FusedSchedulerNode(BaseSchedulerNode):
         super().__init__(scheduler)
         init_group_node(self, scheduler, snodes)
         self.users: List[NodeUser] = []
-        self.group = max(snodes, key=lambda x: int(x.is_reduction())).group
+        self.group = (
+            max(snodes, key=lambda x: int(x.is_reduction())).group[0],
+            _find_main_body_group(snodes),
+        )
 
     @cache_on_self
     def get_name(self) -> str:
@@ -2254,6 +2299,9 @@ class Scheduler:
                 node.get_device().type != "cuda" and config.cpu_backend != "halide"
             ):
                 continue
+            # For fused nodes, loop fusion should not be done individually
+            if isinstance(node, FusedSchedulerNode):
+                continue
             for snode in node.get_nodes():
                 # merge loops for the scheduler node
                 if not isinstance(snode, SchedulerNode) or snode.is_template():
@@ -2266,15 +2314,6 @@ class Scheduler:
                 # We still need retain fake dependencies since codegen the
                 # estimated amount of memory access rely on them.
                 snode.refresh_dependencies(normalize=True)
-
-                # Note that for CPU backend, merging loops will change
-                # snode.group. It's fine for Triton backend.
-                # But if we simplify update snode.group like this:
-                #   group_fn = self.get_backend(snode.node.get_device()).group_fn
-                #   snode.group = (snode.node.get_device(), group_fn(snode._sizes))
-                # There is still an issue due to different snode in a
-                # FusedSchedulerNode having different merged loops.
-                # Skip CPU backend for now.
 
     def fuse_nodes(self, nodes: List[BaseSchedulerNode]) -> List[BaseSchedulerNode]:
         """
