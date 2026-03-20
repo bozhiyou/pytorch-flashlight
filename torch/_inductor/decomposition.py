@@ -225,6 +225,27 @@ def round_dec(x: torch.Tensor, decimals: int = 0) -> torch.Tensor:
     return aten.round(x * ten_pow_decimals) * (1.0 / ten_pow_decimals)
 
 
+def _pw_cast_for_bf16_bmm(f, pw_cast_for_opmath_bmm):
+    """Wrap BMM decomposition to preserve bf16 inputs instead of upcasting to fp32."""
+    @functools.wraps(f)
+    def inner(*args, **kwargs):
+        import torch.utils._pytree as pytree
+        from torch.utils._pytree import tree_map
+        if all(x.dtype != torch.bfloat16 for x in pytree.arg_tree_leaves(*args, **kwargs) if isinstance(x, torch.Tensor)):
+            return pw_cast_for_opmath_bmm(*args, **kwargs)
+
+        def to_bf16_prec(x):
+            if isinstance(x, torch.Tensor):
+                return x.to(torch.bfloat16)
+            else:
+                return x
+
+        r = f(*tree_map(to_bf16_prec, args), **tree_map(to_bf16_prec, kwargs))
+        return r
+
+    return inner
+
+
 @register_decomposition([aten.bmm])
 @pw_cast_for_opmath
 def bmm(
@@ -246,6 +267,17 @@ def bmm(
                 self.squeeze(1) * batch2.squeeze(-1), dim=1, keepdim=True
             ).unsqueeze(1)
     return NotImplemented
+
+
+# Override bmm decomposition to preserve bf16 inputs
+def _override_bmm_decomposition():
+    for overload_name in aten.bmm.overloads():
+        opo = getattr(aten.bmm, overload_name)
+        if opo in decompositions:
+            old_decomp = decompositions.pop(opo)
+            decompositions[opo] = _pw_cast_for_bf16_bmm(old_decomp.__wrapped__, old_decomp)
+
+_override_bmm_decomposition()
 
 
 @register_decomposition([aten.addmm])

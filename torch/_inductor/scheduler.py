@@ -171,6 +171,7 @@ class BaseSchedulerNode:
         self.scheduler: Scheduler = scheduler
 
     def _init_from_node(self, node: ir.Operation) -> None:
+        self.block_hint = getattr(node, 'block_hint', None)
         self.node: Optional[ir.Operation] = node
         self.ancestors: OrderedSet[str] = OrderedSet()
         self.last_usage: OrderedSet[
@@ -982,6 +983,13 @@ class SchedulerNode(BaseSchedulerNode):
 
     def codegen(self, index_vars: Sequence[Sequence[sympy.Expr]]) -> None:
         var_ranges = self.ranges_from_index_vars(index_vars)
+
+        def _reductionx(dtype, src_dtype, reduction_type, value, **kwargs):
+            V.kernel.num_reduction += 1
+            return V.kernel.reductionx(dtype, src_dtype, reduction_type, value, **kwargs)
+
+        original_reductionx = getattr(V.ops, "reductionx", None)
+        V.ops.reductionx = _reductionx
         try:
             with V.set_ops_handler(
                 SimplifyIndexing(V.get_ops_handler(), var_ranges)
@@ -990,6 +998,11 @@ class SchedulerNode(BaseSchedulerNode):
         except Exception:
             log.fatal("Error in codegen for %s", self.node)
             raise
+        finally:
+            if original_reductionx is None:
+                delattr(V.ops, "reductionx")
+            else:
+                V.ops.reductionx = original_reductionx
 
     @cache_on_self
     def pointwise_read_writes(self) -> dependencies.ReadWrites:

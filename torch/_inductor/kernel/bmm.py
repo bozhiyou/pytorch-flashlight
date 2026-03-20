@@ -103,68 +103,93 @@ aten_bmm = ExternKernelChoice(torch.bmm, "at::bmm_out")
 aten_baddbmm = ExternKernelChoice(torch.baddbmm, "at::baddbmm_out")
 
 
+def _bmm_mm_args(
+    mat1,
+    mat2,
+    *others,
+    layout=None,
+    out_dtype=None,
+    use_4x2_dim=False,
+    mat2_transposed=False,
+):
+    """Adapted mm_args without input realization."""
+    *b1, m, k1 = mat1.get_size()
+    if mat2_transposed:
+        *b2, n, k2 = mat2.get_size()
+    else:
+        *b2, k2, n = mat2.get_size()
+    b = [V.graph.sizevars.guard_equals(a, b) for a, b in zip(b1, b2)]
+    if use_4x2_dim:
+        k2 = k2 * 2
+    k = V.graph.sizevars.guard_equals(k1, k2)
+    if layout is None:
+        if out_dtype is None:
+            out_dtype = mat1.get_dtype()
+            # tl.dot: bf16 x bf16 -> fp32
+            if {mat1.get_dtype(), mat2.get_dtype()} == {torch.bfloat16}:
+                out_dtype = torch.float32
+
+        layout = ir.FixedLayout(
+            mat1.get_device(),
+            out_dtype,
+            [*b, m, n],
+        )
+    else:
+        assert out_dtype is None, "out_dtype is ignored if layout is specified."
+
+    return [m, n, k, layout, mat1, mat2, *others]
+
+
+def _make_bmm_inner(m, n, k, layout, mat1, mat2):
+    """Create the inner function and kwargs for ReductionExt-based BMM."""
+    from ..virtualized import ops
+
+    def loader(index, reduction_index):
+        assert len(reduction_index) == 1
+        assert len(index) == len(layout.size)
+        mat1_loader = mat1.make_loader()
+        mat2_loader = mat2.make_loader()
+        mat1_index = index[:-1] + reduction_index
+        mat2_index = index[:-2] + reduction_index + index[-1:]
+        m1 = mat1_loader(mat1_index)
+        m2 = mat2_loader(mat2_index)
+        return ops.dot(m1, m2, input_precision='ieee')
+
+    return dict(
+        input_node=(mat1, mat2),
+        device=layout.device,
+        dst_dtype=layout.dtype,
+        src_dtype=layout.dtype,
+        inner_fn=loader,
+        ranges=layout.size,
+        reduction_ranges=[k],
+    )
+
+
 @L.register_lowering(aten.bmm)
 def tuned_bmm(mat1, mat2, *, layout=None):
     if all(x.get_device().type == "cpu" for x in [mat1, mat2]):
-        # decompose to small ops when memory bound
-        if mat1.get_size()[1] == 1 or mat2.get_size()[2] == 1:
-            mat1 = L.unsqueeze(mat1, -1)
-            mat2 = L.unsqueeze(mat2, 1)
-            return L.sum_(L.mul(mat1, mat2), axis=2)
+        # Fall back to original template-based BMM for CPU
+        m, n, k, layout, mat1, mat2 = mm_args(mat1, mat2, layout=layout)
+        choices = [aten_bmm.bind((mat1, mat2), layout)] if use_aten_gemm_kernels() else []
+        if len(choices) == 0:
+            choices.append(aten_bmm.bind((mat1, mat2), layout))
+        return autotune_select_algorithm("bmm", choices, [mat1, mat2], layout)
 
-        def is_valid_to_require_contiguous(t):
-            if not ir.is_storage_and_layout(t):
-                return True
-            _, layout = ir.as_storage_and_layout(t, freeze=False)
-            return isinstance(layout, ir.FlexibleLayout)
-
-        def is_preferred_layout_as_bmm_input(sizes, strides):
-            # contiguous on one of the last two dims
-            return (
-                strides[-1] == 1 and (sizes[-2] == 1 or strides[-2] >= sizes[-1])
-            ) or (strides[-2] == 1 and (sizes[-1] == 1 or strides[-1] >= sizes[-2]))
-
-        # Make the input of bmm contiguous
-        # if it is not contiguous on either of the last two dims,
-        # because bmm cpu implementation would do contiguous() if not.
-        # This is to avoid additional copies in bmm.
-        def may_require_contiguous(t, meta_t):
-            sizes = meta_t.meta["val"].size()
-            strides = meta_t.meta["val"].stride()
-            if not is_preferred_layout_as_bmm_input(sizes, strides):
-                t = ir.ExternKernel.require_contiguous(t)
-            return t
-
-        if is_valid_to_require_contiguous(mat1):
-            meta_mat1 = V.graph.current_node.args[0]
-            mat1 = may_require_contiguous(mat1, meta_mat1)
-        if is_valid_to_require_contiguous(mat2):
-            meta_mat2 = V.graph.current_node.args[1]
-            mat2 = may_require_contiguous(mat2, meta_mat2)
-
-    m, n, k, layout, mat1, mat2 = mm_args(mat1, mat2, layout=layout)
-
-    # options to tune from
-    choices = [aten_bmm.bind((mat1, mat2), layout)] if use_aten_gemm_kernels() else []
-    if use_triton_template(layout):
-        for config in mm_configs(m, n, k):
-            bmm_template.maybe_append_choice(
-                choices,
-                input_nodes=(mat1, mat2),
-                layout=layout,
-                **mm_options(config, m, n, k, layout),
-            )
-    static_shape, is_nonzero = _is_static_problem([mat1, mat2], layout)
-    if static_shape and is_nonzero and use_cutlass_template(layout, m, n, k):
-        from ..codegen.cuda.gemm_template import CUTLASS3xGemmTemplate
-
-        CUTLASS3xGemmTemplate.add_cutlass_gemm_choices(choices, layout, [mat1, mat2])
-
-    if len(choices) == 0:
-        log.warning("No choices for GEMM, using ATen backend as fallback")
-        choices.append(aten_bmm.bind((mat1, mat2), layout))
-
-    return autotune_select_algorithm("bmm", choices, [mat1, mat2], layout)
+    kwargs = _make_bmm_inner(*_bmm_mm_args(mat1, mat2, layout=layout))
+    result = ir.ReductionExt.create(
+        reduction_type='sum',
+        reduction_hint=ir.ReductionHint.INNER,
+        **kwargs,
+    )
+    if isinstance(
+        result.data.data, ir.Reduction
+    ):  # Only realize if reduction isn't unrolled
+        result.realize()
+    # block_hint guides tiling: None=not tiled, int=tiled dimension group
+    # For bmm: [None, ..., 1, 0] creates a 2D tiling scheme (M, N)
+    result.data.data.block_hint = [None for _ in range(len(result.data.get_size()) - 2)] + [1, 0]
+    return result
 
 
 # Don't register this since it is slower than decomposing it

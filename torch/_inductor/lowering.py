@@ -156,7 +156,6 @@ add_needs_realized_inputs(
         aten.as_strided_copy,
         aten.avg_pool2d,
         aten.avg_pool2d_backward,
-        aten.bmm,
         aten.convolution,
         aten.convolution_backward,
         aten.max_pool2d_with_indices,
@@ -256,7 +255,33 @@ def in_namespace(op, namespace):
     return False
 
 
+def _to_dtype_for_bmm(x, dtype, copy=False, use_compute_types=True):
+    """Helper for BMM mixed-precision: convert tensor to dtype."""
+    src_dtype = x.get_dtype()
+    if src_dtype == dtype:
+        return clone(x) if copy else x
+
+    def _inner(x):
+        return ops.to_dtype(x, dtype, src_dtype=src_dtype, use_compute_types=use_compute_types)
+
+    return make_pointwise(_inner, override_return_dtype=dtype)(x)
+
+
 def transform_args(args, broadcast, type_promotion_kind, convert_input_to_bool):
+    # For BMM with mixed bf16/fp32, disable promotion and downcast to bf16
+    if V.graph.current_node.target in [getattr(op, ov) for op in (
+            torch.ops.aten.bmm,
+        ) for ov in op.overloads()]:
+        a, b = args[:2]
+        if isinstance(a, TensorBox) and isinstance(b, TensorBox):
+            if {a.get_dtype(), b.get_dtype()} == {torch.bfloat16, torch.float32}:
+                type_promotion_kind = None
+                args = (
+                    [a, _to_dtype_for_bmm(b, torch.bfloat16, use_compute_types=False)]
+                    if a.get_dtype() == torch.bfloat16
+                    else [_to_dtype_for_bmm(a, torch.bfloat16, use_compute_types=False), b]
+                ) + args[2:]
+
     indices = [i for i, x in enumerate(args) if isinstance(x, TensorBox)]
     if (type_promotion_kind or convert_input_to_bool) and indices:
         if convert_input_to_bool:

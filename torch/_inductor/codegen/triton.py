@@ -50,7 +50,7 @@ from ..utils import (
     sympy_dot,
     sympy_subs,
 )
-from ..virtualized import _ops as ops, OpsHandler, ReductionType, StoreMode, V
+from ..virtualized import _ops as ops, OpsHandler, OpsWrapper, ReductionType, StoreMode, V
 from ..wrapper_benchmark import get_kernel_category_by_source_code
 from .common import (
     BackendFeature,
@@ -535,15 +535,30 @@ class TritonPrinter(PythonPrinter):
 texpr = TritonPrinter().doprint
 
 
+def ops_wrapper(f):
+    """Wrap a function to unwrap/rewrap OpsValue arguments."""
+    assert callable(f)
+
+    def fn(*args, **kwargs):
+        new_args = [OpsWrapper._unwrap(a) for a in args]
+        new_kwargs = {k: OpsWrapper._unwrap(v) for k, v in kwargs.items()}
+        return OpsWrapper._wrap(f(*new_args, **new_kwargs))
+
+    return fn
+
+
+INPLACE_REDUCTION_COMBINE_FN = {
+    "sum": ops_wrapper(lambda *args: "{} += {}".format(*args)),
+}
+
+
 def triton_compute_type(dtype):
     triton_type_name = str(dtype).split(".")[-1]
     if triton_type_name == "bool":
         triton_type_name = "int1"
-    elif (
-        triton_type_name in ("float16", "bfloat16")
-        and config.triton.codegen_upcast_to_fp32
-    ):
-        # float16 math is done in float32 inside the kernel
+    elif triton_type_name in ("float16", "bfloat16"):
+        # Unconditionally upcast fp16/bf16 to fp32 for computation.
+        # Models the behavior of Tensor Cores: f16*f16 + f32 -> f32.
         triton_type_name = "float32"
     elif triton_type_name == "float8_e4m3fn":
         triton_type_name = "float8e4nv"
@@ -1110,6 +1125,18 @@ class TritonKernelOverrides(TritonOverrides):
         )
 
     @staticmethod
+    def dot(a, b, **kwargs):
+        return f"tl.dot({', '.join([str(a), str(b)] + [f'{k}={repr(v)}' for k,v in kwargs.items()])})"
+
+    @staticmethod
+    def exp(x):
+        return f"tl_math.exp2(({x}) * 1.44269504)"
+
+    @staticmethod
+    def maximum(a, b):
+        return f"tl.maximum({a}, {b})"
+
+    @staticmethod
     def frexp(x):
         cache_key = f"frexp({x})"
         if cache_key in V.kernel.cse.cache:
@@ -1266,6 +1293,9 @@ class TritonKernel(SIMDKernel):
         Heuristic to set self.persistent_reduction and add guards
         if needed.
         """
+        # Disable persistent reduction for block-tiled kernels (e.g. bmm)
+        if getattr(self, '_block_hints', None):
+            return False
         if not (self.inside_reduction and config.triton.persistent_reductions):
             return False
         threshold = {
@@ -2125,6 +2155,263 @@ class TritonKernel(SIMDKernel):
             self.outside_loop_vars.add(result_var)
 
         return result_var
+
+    def reductionx(
+        self,
+        dtype: torch.dtype,
+        src_dtype: torch.dtype,
+        reduction_type: ReductionType,
+        value: Union[CSEVariable, Tuple[CSEVariable, ...]],
+        # extended args
+        multilane=True,     # i.e. RBLOCK > 1
+        contraction=False,      # no r dim in result if True
+        writeback_later=False,
+        modification=None,
+    ) -> Union[CSEVariable, Tuple[CSEVariable, ...]]:
+        """Extended reduction supporting block-level contractions (e.g. matmul via tl.dot),
+        single-lane reductions, and dependent reduction fusion via modification parameter."""
+        assert self == V.kernel
+        assert isinstance(self, TritonKernel)
+
+        assert self.inside_reduction
+        if not contraction and multilane:
+            masks = OrderedSet(f"{tree.prefix}mask" for tree in self.range_trees)
+            self.filter_masks(masks)
+            masks = sorted(masks)
+            if self._load_mask:
+                masks.append(self._load_mask)
+        else:
+            masks = []
+        reduction_range_prefix = self.range_trees[-1].prefix
+
+        if not contraction and multilane:
+            dense_size_str = self.dense_size_str()
+            value = self._map_tuple_or_scalar(
+                lambda v: self.cse.generate(
+                    self.compute, f"tl.broadcast_to({v}, {dense_size_str})"
+                ),
+                value,
+            )
+
+        dim: int
+        root_op: str
+
+        def final_reduction(value):
+            use_helper = reduction_type in {"any", "max", "min", "prod"}
+            module = "triton_helpers" if use_helper else "tl"
+            if reduction_type in {"max", "min"}:
+                return self.reduction_resize(
+                    f"{module}.{reduction_type}2({value}, {dim})"
+                )
+            return self.reduction_resize(f"{module}.{reduction_type}({value}, {dim})")
+
+        def final_argreduce(buffer, result_var, value, index):
+            buffer.splice(
+                f"""\
+            _, {result_var}_tmp = triton_helpers.{root_op}_with_index({value}, {index}, {dim})
+            {result_var} = {self.reduction_resize(f'{result_var}_tmp')}
+            """
+            )
+
+        cache_key = (src_dtype, reduction_type, value)
+        if cache_key in self.cse.reduction_cache:
+            return self.cse.reduction_cache[cache_key]
+
+        dim = self.triton_tensor_ndim() - 1
+        acc_type = triton_acc_type(src_dtype)
+        result_var: Any = self.cse.newvar()
+        result_var.mask_vars = OrderedSet(var for var in masks if var[0] != "r")
+        cond = " & ".join(masks)
+
+        def where_cond(tval, fval):
+            if not cond:
+                return tval
+            return TritonKernelOverrides.where(cond, tval, fval)
+
+        if self.persistent_reduction:
+            default = ir.Reduction.default_value(reduction_type, src_dtype)
+            default = self._map_tuple_or_scalar(constant_repr, default)
+
+            def _mask_value(value, default):
+                return self.cse.generate(self.compute, where_cond(value, default))
+
+            if isinstance(value, tuple):
+                masked_value = [_mask_value(v, d) for v, d in zip(value, default)]
+            else:
+                masked_value = _mask_value(value, default)
+
+            if reduction_type in {"argmax", "argmin"}:
+                accumulator_index = str(
+                    self.cse.generate(
+                        self.compute,
+                        f"tl.broadcast_to({reduction_range_prefix}index, {masked_value}.shape)",
+                    )
+                )
+                root_op = {"argmax": "max", "argmin": "min"}[reduction_type]
+                final_argreduce(
+                    self.compute, result_var, masked_value, accumulator_index
+                )
+            elif reduction_type == "welford_reduce":
+                result_var = self.welford_reduce_fallback(dtype, value)
+            elif reduction_type == "welford_combine":
+                mean, m2, weight = masked_value
+                welford = f"triton_helpers.welford({mean}, {m2}, {weight}, {dim})"
+                mean, m2, weight = (self.cse.newvar() for _ in range(3))
+                self.compute.writeline(f"{mean}, {m2}, {weight} = {welford}")
+
+                result_var = tuple(
+                    self.cse.generate(self.compute, self.reduction_resize(var_name))
+                    for var_name in (mean, m2, weight)
+                )
+            else:
+                result_var = self.cse.generate(
+                    self.compute, final_reduction(masked_value)
+                )
+        else:
+            accumulator = f"_{result_var}" if not contraction and multilane else result_var
+            default = ir.Reduction.default_accumulator(reduction_type, src_dtype)
+            default = self._map_tuple_or_scalar(constant_repr, default)
+            prefix = self.body if self.range_trees[-1].is_loop else self.loads
+            if not isinstance(default, tuple):
+                if not contraction and multilane:
+                    prefix.writeline(
+                        f"{accumulator} = tl.full({self.dense_size_str()}, {default}, {acc_type})"
+                    )
+                else:
+                    if self.triton_tensor_ndim() == 1:
+                        prefix.writeline(
+                            f"{accumulator} = triton_helpers.promote_to_tensor({default})"
+                        )
+                    else:
+                        prefix.writeline(
+                            f"{accumulator} = tl.full([{', '.join(self.dense_size_list()[:-1] + (['1'] if not contraction else []))}], {default}, {acc_type})"
+                        )
+
+            if reduction_type in {"argmax", "argmin"}:
+                accumulator_index = f"_{result_var}_index"
+                long_max = torch.iinfo(torch.int64).max
+                prefix.writeline(
+                    f"{accumulator_index} = tl.full({self.dense_size_str()}, {long_max}, tl.int64)"
+                )
+                root_op = {"argmax": "max", "argmin": "min"}[reduction_type]
+
+                self.compute.splice(
+                    f"""\
+                {accumulator}_next, {accumulator_index}_next = triton_helpers.{root_op}imum_with_index(
+                    {accumulator}, {accumulator_index}, {value}, {reduction_range_prefix}index
+                )
+                {accumulator} = {where_cond(f'{accumulator}_next', accumulator)}
+                {accumulator_index} = {where_cond(f'{accumulator_index}_next', accumulator_index)}
+                """
+                )
+                final_argreduce(self.suffix, result_var, accumulator, accumulator_index)
+            elif is_welford_reduction(reduction_type):
+                accumulator = f"{result_var}_mean"
+                accumulator_m2 = f"{result_var}_m2"
+                accumulator_weight = f"{result_var}_weight"
+                prefix.writeline(
+                    f"{accumulator} = tl.zeros({self.dense_size_str()}, {acc_type})"
+                )
+                prefix.writeline(
+                    f"{accumulator_m2} = tl.zeros({self.dense_size_str()}, {acc_type})"
+                )
+                prefix.writeline(
+                    f"{accumulator_weight} = tl.zeros({self.dense_size_str()}, {acc_type})"
+                )
+
+                if reduction_type == "welford_combine":
+                    mean, m2, weight = value
+                    self.compute.splice(
+                        f"""\
+                    {accumulator}_next, {accumulator_m2}_next, {accumulator_weight}_next = triton_helpers.welford_combine(
+                        {accumulator}, {accumulator_m2}, {accumulator_weight},
+                        {mean}, {m2}, {weight}
+                    )
+                    """
+                    )
+                else:
+                    assert reduction_type == "welford_reduce"
+                    self.compute.splice(
+                        f"""\
+                    {accumulator}_next, {accumulator_m2}_next, {accumulator_weight}_next = triton_helpers.welford_reduce(
+                        {value}, {accumulator}, {accumulator_m2}, {accumulator_weight}, roffset == 0
+                    )
+                    """
+                    )
+
+                self.compute.splice(
+                    f"""\
+                {accumulator} = {where_cond(f'{accumulator}_next', accumulator)}
+                {accumulator_m2} = {where_cond(f'{accumulator_m2}_next', accumulator_m2)}
+                {accumulator_weight} = {where_cond(f'{accumulator_weight}_next', accumulator_weight)}
+                """
+                )
+
+                result_mean = result_var
+                result_m2 = self.cse.newvar()
+                result_weight = self.cse.newvar()
+                self.suffix.splice(
+                    f"""\
+                {result_mean}_tmp, {result_m2}_tmp, {result_weight}_tmp = triton_helpers.welford(
+                    {accumulator}, {accumulator_m2}, {accumulator_weight}, {dim}
+                )
+                {result_mean} = {self.reduction_resize(f'{result_mean}_tmp')}
+                {result_m2} = {self.reduction_resize(f'{result_m2}_tmp')}
+                {result_weight} = {self.reduction_resize(f'{result_weight}_tmp')}
+                """
+                )
+                result_var = result_mean, result_m2, result_weight
+            else:
+                if modification is not None:
+                    updated_accumulator = self.overrides.modification(modification[0], accumulator, **modification[1])
+                    self.compute.writeline(
+                            f"{accumulator} = {updated_accumulator}"
+                        )
+
+                if not contraction and not multilane:
+                    if reduction_type in {"max", "min"}:
+                        value = self.reduction_resize(getattr(ops, reduction_type)(value, dim))
+                    else:
+                        value = final_reduction(value)
+                combine_fn = ir.get_reduction_combine_fn(reduction_type, src_dtype)
+                updated = combine_fn(accumulator, value)
+
+                if not writeback_later:
+                    if not contraction and multilane:
+                        self.compute.writeline(
+                            f"{accumulator} = {where_cond(updated, accumulator)}"
+                        )
+                    else:
+                        self.compute.writeline(
+                            f"{accumulator} = {updated}"
+                        )
+                else:
+                    self.cse.reduction_cache[ops._unwrap(updated)] = result_var
+                    self.stores.writeline(
+                        f"{accumulator} = {where_cond(updated, accumulator)}"
+                    )
+                if not contraction and multilane:
+                    if src_dtype == torch.bool:
+                        accumulator = f"{accumulator}.to(tl.int8)"
+                        result_type = triton_compute_type(dtype)
+                        self.suffix.writeline(
+                            f"{result_var} = {final_reduction(accumulator)}.to({result_type})"
+                        )
+                    else:
+                        self.suffix.writeline(
+                            f"{result_var} = {final_reduction(accumulator)}"
+                        )
+
+        self.cse.reduction_cache[cache_key] = result_var
+
+        if isinstance(result_var, tuple):
+            assert all(isinstance(x, TritonCSEVariable) for x in result_var)
+            self.outside_loop_vars |= OrderedSet(result_var)
+        else:
+            assert isinstance(result_var, TritonCSEVariable)
+            self.outside_loop_vars.add(result_var)
+
+        return result_var if not writeback_later else ops._unwrap(updated)
 
     def store_reduction(self, name: str, index: sympy.Expr, value: CSEVariable):
         assert self.inside_reduction

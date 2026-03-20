@@ -749,10 +749,39 @@ class GraphLowering(torch.fx.Interpreter):
             return buf
         raise RuntimeError(f"Failed to find buffer matching name {buffer_name}")
 
+    def _get_dtype_raw(self, buffer_name: str) -> torch.dtype:
+        """Get dtype without bf16 restore logic."""
+        if buffer_name in self.constants:
+            return self.constants[buffer_name].dtype
+        if buffer_name in self.name_to_buffer:
+            return self.name_to_buffer[buffer_name].get_dtype()
+        if buffer_name in self.graph_inputs:
+            return self.graph_inputs[buffer_name].get_dtype()
+        m = re.match(r"(as_strided|reinterpret_tensor)\(([a-zA-Z0-9_]+),", buffer_name)
+        if m:
+            return self._get_dtype_raw(m.group(1))
+        raise KeyError(f"could not find {buffer_name}")
+
     def get_dtype(self, buffer_name: str) -> torch.dtype:
         if buffer_name in self.constants:
             return self.constants[buffer_name].dtype
         if buffer_name in self.name_to_buffer:
+            # Ad-hoc bf16 restore: when all kernel inputs are bf16,
+            # restore output dtype to bf16 (undoing fp32 accumulation metadata)
+            from .virtualized import V
+            if hasattr(V, 'kernel') and V.kernel is not None and hasattr(V.kernel, 'args'):
+                try:
+                    input_dtypes = {
+                        self._get_dtype_raw(outer)
+                        for outer, inner in V.kernel.args.input_buffers.items()
+                        if not V.kernel.args._buffer_is_marked_removed(inner)
+                    }
+                    if input_dtypes == {torch.bfloat16} and self.name_to_buffer[buffer_name].get_dtype() != torch.bfloat16:
+                        self.name_to_buffer[buffer_name].get_dtype = lambda *_: torch.bfloat16
+                        V.kernel.inplace_update_buffers.pop(buffer_name, None)
+                        return torch.bfloat16
+                except (AttributeError, KeyError):
+                    pass
             return self.name_to_buffer[buffer_name].get_dtype()
         if buffer_name in self.graph_inputs:
             return self.graph_inputs[buffer_name].get_dtype()

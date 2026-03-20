@@ -424,7 +424,7 @@ debug_fusion = os.environ.get("TORCHINDUCTOR_DEBUG_FUSION") == "1"
 benchmark_fusion = os.environ.get("TORCHINDUCTOR_BENCHMARK_FUSION") == "1"
 enabled_metric_tables = os.environ.get("TORCHINDUCTOR_ENABLED_METRIC_TABLES", "")
 loop_ordering_after_fusion = (
-    os.environ.get("TORCHINDUCTOR_LOOP_ORDERING_AFTER_FUSION", "0") == "1"
+    os.environ.get("TORCHINDUCTOR_LOOP_ORDERING_AFTER_FUSION", "1") == "1"
 )
 
 # For Triton Templates, select fastest of best template + epilogue vs best template + separate epilogue kernel
@@ -958,7 +958,8 @@ class triton:
     inject_relu_bug_TESTING_ONLY: Optional[str] = None
 
     # Whether to upcast float16 / bfloat16 to float32 in triton codegen (Experimental)
-    codegen_upcast_to_fp32 = True
+    # Disabled: unconditional upcasting is now done in triton_compute_type()
+    codegen_upcast_to_fp32 = False
 
 
 class aot_inductor:
