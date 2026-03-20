@@ -2624,6 +2624,25 @@ class View(GenericView):
         reindex = cls.dynamic_reshape_indexer(old_size, new_size)
         return cls(x, list(new_size), reindex)
 
+    def make_loader(self):
+        """Extended to detect unsqueeze and add dimension broadcasting."""
+        inner = self.data.make_loader()
+        reindex = self.make_reindexer()
+
+        def loader(idx):
+            idx_old = reindex(idx)
+            loaded = inner(idx_old)
+
+            s, l = (idx_old, idx) if len(idx_old) < len(idx) else (idx, idx_old)
+            if all(i in s or i == sympy.S.Zero for i in l):
+                # squeeze/unsqueeze
+                axis = [':' if i in s else None for i in l]
+                if None in axis[-2:]:  # 2D mm broadcasting
+                    return ops.unsqueeze(loaded, axis[-2:])
+            return loaded
+
+        return loader
+
     @staticmethod
     def resolve_negative_size(old_size, new_size):
         new_size = [V.graph.sizevars.simplify(x) for x in new_size]
@@ -2760,13 +2779,19 @@ class ReinterpretView(BaseView):
         return list(self.layout.stride)
 
     def make_loader(self):
+        """Extended to detect unsqueeze and add dimension broadcasting."""
         def loader(index):
             indexer = self.layout.make_indexer()
             tmp_loader = ops.load(self.get_name(), indexer(index))
             if self.layout.dtype != self.data.dtype:
-                return ops.to_dtype_bitcast(tmp_loader, self.dtype, self.data.dtype)
+                ret = ops.to_dtype_bitcast(tmp_loader, self.dtype, self.data.dtype)
             else:
-                return tmp_loader
+                ret = tmp_loader
+            if len(self.layout.size) > len(self.data.layout.size):
+                axis = [':' if s != 0 else None for s in self.layout.stride]
+                if None in axis[-2:]:  # 2D mm broadcasting
+                    return ops.unsqueeze(ret, axis[-2:])
+            return ret
 
         return loader
 
@@ -3213,7 +3238,9 @@ class FixedLayout(Layout):
         )
 
     def make_indexer(self):
-        """A closure containing math to read a given element"""
+        """A closure containing math to read a given element.
+        Extended to track original index order for N-dimensional tiling.
+        """
 
         def indexer(index):
             assert len(index) == len(self.stride)
@@ -3222,6 +3249,9 @@ class FixedLayout(Layout):
             for idx, stride, sz in zip(index, self.stride, self.size):
                 if sz != 1:
                     result = result + idx * stride
+            # Track original index order for block tiling support
+            from .codegen.triton import IndexingVarOrder
+            IndexingVarOrder.add(result, index)
             return result
 
         return indexer

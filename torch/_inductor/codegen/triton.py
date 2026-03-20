@@ -1,6 +1,8 @@
 # mypy: allow-untyped-defs
 from __future__ import annotations
 
+import collections
+import contextlib
 import dataclasses
 import functools
 import itertools
@@ -16,6 +18,7 @@ from typing import (
     Iterable,
     List,
     Optional,
+    Sequence,
     Tuple,
     TYPE_CHECKING,
     Union,
@@ -42,13 +45,17 @@ from ..runtime.hints import ReductionHint, TRITON_MAX_BLOCK
 from ..runtime.runtime_utils import get_max_y_grid, next_power_of_2
 from ..utils import (
     cache_on_self,
+    ceildiv,
     get_bounds_index_expr,
     get_fused_kernel_name,
     get_kernel_metadata,
     is_welford_reduction,
     Placeholder,
     sympy_dot,
+    sympy_index_symbol,
+    sympy_product,
     sympy_subs,
+    VarRanges,
 )
 from ..virtualized import _ops as ops, OpsHandler, OpsWrapper, ReductionType, StoreMode, V
 from ..wrapper_benchmark import get_kernel_category_by_source_code
@@ -1137,6 +1144,10 @@ class TritonKernelOverrides(TritonOverrides):
         return f"tl.maximum({a}, {b})"
 
     @staticmethod
+    def unsqueeze(x, dimensions):
+        return f"{x}[{', '.join(map(str, dimensions))}]"
+
+    @staticmethod
     def frexp(x):
         cache_key = f"frexp({x})"
         if cache_key in V.kernel.cse.cache:
@@ -1266,7 +1277,8 @@ class TritonKernel(SIMDKernel):
     def _max_block_size(self, tree: IterationRangesEntry) -> int:
         return TRITON_MAX_BLOCK[tree.prefix.upper()]
 
-    def codegen_range_tree(self):
+    def _codegen_range_tree(self):
+        """Perform actual range tree codegen. Called after finalize_indexing."""
         for tree in self.range_trees:
             # reduction indexing goes inside a loop
             if not tree.is_loop:
@@ -1277,6 +1289,21 @@ class TritonKernel(SIMDKernel):
             self.body.writeline(
                 f"rbase = {self.iteration_ranges_ranges_code(self.range_trees[-1])}"
             )
+
+    def codegen_range_tree(self):
+        """Delay range tree codegen until finalize_indexing, when block hierarchy is known."""
+        pass
+
+    def finalize_indexing(self, indices: Sequence[sympy.Expr]):
+        """
+        Hook called right before codegen with every index that will be
+        used in the fused kernel. Creates RangeTreeExt metadata and then
+        performs the deferred range tree codegen.
+        """
+        for tree in self.range_trees:
+            setattr(tree, 'block_meta', RangeTreeExt(tree))
+        fusion_log.debug("-" * 18)
+        self._codegen_range_tree()
 
     def need_numel_args(self):
         r"""
@@ -1319,9 +1346,72 @@ class TritonKernel(SIMDKernel):
             and V.graph.sizevars.statically_known_geq(self.numels[-1], 256)  # type: ignore[arg-types]
         )
 
+    def triton_tensor_ndim(self):
+        """Poll tree meta for one-to-many tree-to-tensor_dim mapping."""
+        ndim = 0
+        for tree in self.range_trees:
+            if tree.tensor_dim is None:
+                continue
+            if block_meta := getattr(tree, 'block_meta', None):
+                ndim += block_meta.triton_tensor_ndim()
+                continue
+            ndim += 1
+        return ndim
+
+    def dense_size_list(self) -> list[str]:
+        """Dense size/block size list with multiple dense sizes per tree and suffix support."""
+        sizes = []
+        for tree in self.range_trees:
+            if tree.tensor_dim is None:
+                continue
+            if treex := getattr(tree, 'block_meta', None):
+                sizes.extend(treex.dense_size_list())
+                continue
+            # fallback to original implementation
+            if tree.prefix != 'r' or self.inside_reduction:
+                prefix, suffix = tree.name.split('index')
+                assert tree.prefix == prefix, f"{tree.name=} {tree.prefix=}"
+                sizes.append(f"{tree.prefix.upper()}BLOCK{suffix}")
+        return sizes
+
     @property
     def assert_function(self) -> str:
         return "tl.device_assert"
+
+    @contextlib.contextmanager
+    def set_current_node(self, node):
+        """
+        Override to relay block_hint from scheduler to kernel and reset tensor_dim.
+        """
+        with super().set_current_node(node):
+            if self.inside_reduction:  # default: multi-lane reduction
+                for i, tree in enumerate(self.range_trees):
+                    assert tree.tensor_dim == i or tree.numel == 1, \
+                        "broken assumption that each tree associates an output tensor dimension"
+
+            if block_hint := getattr(node, 'block_hint', None):
+                if old_block_hint := getattr(self, 'block_hint', None):
+                    for new, old in zip(block_hint, old_block_hint):
+                        assert new == old, f"incompatible block hint {old_block_hint} {block_hint}"
+                    if len(block_hint) > len(old_block_hint):
+                        setattr(self, 'block_hint', block_hint)
+                else:
+                    setattr(self, 'block_hint', block_hint)
+            yield
+
+    def set_ranges(self, *lengths):
+        """Override to also set range block hint."""
+        if blockhint := getattr(self.current_node, 'block_hint', None):
+            hint_offset = 0
+            for i, ranges in enumerate(lengths):
+                if hint_offset >= len(blockhint):
+                    break
+                tree_hint = blockhint[hint_offset:hint_offset + len(ranges)]
+                if old_tree_hint := getattr(self.range_trees[i], 'block_hint', None):
+                    assert old_tree_hint == tree_hint, f"{tree_hint} overwrites {old_tree_hint} on {self.range_trees[i]}"
+                setattr(self.range_trees[i], 'block_hint', tree_hint)
+                hint_offset += len(ranges)
+        return super().set_ranges(*lengths)
 
     def indexing(
         self,
@@ -1334,7 +1424,36 @@ class TritonKernel(SIMDKernel):
     ):
         """
         Compute the index and mask to pass to tl.load() or tl.store()
+
+        Extended with N-dimensional mask generation for block tiling support.
         """
+        # N-dimensional mask generation for block tiling
+        if override_mask is None:
+            var_ranges = self.var_ranges()
+            var_to_blocked_dim = get_variable_to_block_dim_map(self, index)
+            ndim = len(set(var_to_blocked_dim.values()))
+
+            index = _simplify_subexpression(self, index)
+            if ndim <= 1:
+                override_mask = ' & '.join(f"({var} < {var_ranges[var]})" for arg in index.args for var in arg.free_symbols) or None
+            else:
+                masks = []
+                for arg in (index.args or (index,)):
+                    if not arg.free_symbols:  # constant offset
+                        continue
+                    assert len(arg.free_symbols) == 1
+                    var = next(iter(arg.free_symbols))
+                    if var not in var_ranges:
+                        continue  # one-shot var
+                    if var not in var_to_blocked_dim:
+                        masks.append(f"({var} < {var_ranges[var]})")
+                        continue
+                    i = var_to_blocked_dim[var]
+                    dims = ["None"] * ndim
+                    dims[-i-1] = ':'
+                    masks.append(f"({var} < {var_ranges[var]})[{', '.join(dims)}]")
+                override_mask = ' & '.join(masks) or None
+
         index = self.prepare_indexing(index)
         index_vars = index.free_symbols
         has_rindex = False
@@ -2644,6 +2763,65 @@ class TritonKernel(SIMDKernel):
 
         return tuple(result_vars)
 
+    def is_broadcasted(self, index: sympy.Expr):
+        """Fix use of entry.parent to entry.root."""
+        # Note. This may not be correct when there is indirect indexing
+        if self.is_indirect_indexing(index):
+            return False
+
+        index_numels = [1] * len(self.range_trees)
+        for symbol in index.free_symbols:
+            if symbol not in self.range_tree_nodes:
+                # Non-iterated variables, e.g. strides
+                continue
+            entry = self.range_tree_nodes[symbol]  # type: ignore[index]
+            assert isinstance(entry.root, IterationRangesRoot)
+            index_numels[entry.root.index] *= entry.length
+
+        # If the index variables only iterate over a subset of the kernel
+        # numels, then it must be broadcasted.
+        simplify = V.graph.sizevars.simplify
+        return simplify(sympy_product(index_numels)) == simplify(sympy_product(self.numels)) or any(
+            simplify(idx_range) != simplify(iter_range)  # type: ignore[arg-type]
+            for idx_range, iter_range in zip(index_numels, self.numels)
+        )
+
+    def index_to_str(self, index: sympy.Expr) -> str:
+        """Extends index_to_str to handle N-dimensional tiling for advanced fusions.
+
+        Adds broadcasting semantics (e.g., `[:, None]`) during string generation
+        for multi-dimensional block tiling.
+        """
+        index_str = super().index_to_str(index)
+        if isinstance(index, list):
+            return index_str
+
+        var_to_blocked_dim = get_variable_to_block_dim_map(self, index)
+        ndim = len(set(var_to_blocked_dim.values()))
+
+        if ndim <= 1:
+            return index_str
+        args = []
+        for arg in (index.args or (index,)):
+            if not arg.free_symbols:  # constant offset
+                args.append(f"{arg}")
+                continue
+            assert len(arg.free_symbols) == 1
+            var = next(iter(arg.free_symbols))
+            if var not in var_to_blocked_dim:
+                args.append(f"{arg}")
+                continue
+            i = var_to_blocked_dim[var]
+            dims = ["None"] * ndim
+            dims[-i-1] = ':'
+            args.append(f"({arg})[{', '.join(dims)}]")
+        index_str = ' + '.join(args)
+        return index_str
+
+    def combine_contiguous_dims(self, index: sympy.Expr, tree: IterationRangesRoot):
+        """Disable combining (flattening) because ND tiling is implemented; keep the broadcasted shape."""
+        return index
+
     def codegen_body(self):
         """
         Concat output code from index_code, loads, compute, stores,
@@ -2806,6 +2984,9 @@ class TritonKernel(SIMDKernel):
         )
 
     def _get_heuristic(self):
+        if getattr(self, 'block_hint', None) or any(getattr(tree, 'block_hint', None) for tree in self.range_trees):
+            assert self.inside_reduction
+            return "blockreduction"
         if self.persistent_reduction:
             assert self.inside_reduction
             return "persistent_reduction"
@@ -2854,23 +3035,15 @@ class TritonKernel(SIMDKernel):
         return inductor_meta
 
     def codegen_kernel(self, name=None):
+        """
+        Extended codegen_kernel with block_args, constexprs, and blockreduction support.
+        """
         code = IndentedBuffer()
 
         size_hints = []
         for numel in self.numels:
             numel_hint = V.graph.sizevars.symbolic_hint(numel)
             if not isinstance(numel_hint, (int, sympy.Integer)):
-                # This default heuristic hint was picked carefully: it is
-                # large, to ensure that we don't shrink the block size (since
-                # if you don't have many elements, it'd be wasteful to pick a
-                # large block size).  Since we don't know how many elements we
-                # might have, we should be OK with some inefficiency to make
-                # sure we handle the large case well.  8192 is the largest
-                # block size we support, so we pick that.
-                #
-                # If we have a better hint for unbacked SymInts (e.g., because
-                # a user told us, or we are tracking upper bounds) we could
-                # use that here.
                 size_hint = 8192
             else:
                 size_hint = next_power_of_2(int(numel_hint))
@@ -2883,6 +3056,7 @@ class TritonKernel(SIMDKernel):
 
         if name is None:
             code.splice(gen_common_triton_imports())
+            code.splice("import monkeypatch.fusion.triton_heuristics")
 
             if config.benchmark_kernel:
                 code.splice(self.imports_for_benchmark_kernel())
@@ -2891,8 +3065,6 @@ class TritonKernel(SIMDKernel):
         # maps actual expression to SizeArg if it is in sizevars replacements
         for i, arg in enumerate(signature):
             if isinstance(arg, SizeArg):
-                # mypy is unhappy about the sympy.Expr
-                # type for the key of the dict below
                 symbol = cast(sympy.Symbol, arg.expr)
                 if symbol in V.graph.sizevars.inv_precomputed_replacements:
                     signature[i] = SizeArg(
@@ -2912,15 +3084,6 @@ class TritonKernel(SIMDKernel):
             if mutation in self.args.output_buffers:
                 mutated_args.add(self.args.output_buffers[mutation])
 
-        # workspace arguments are mutated, but are not marked as mutations in self.mutations
-        # because their buffers are added during codegen, and aren't tracked during
-        # lowering/scheduling. So we add them as mutated_args explicitly below.
-        #
-        # In the logic below, we only mark the workspaces a mutated if they are marked with
-        # zero_fill: that's because, if we don't expect the buffer to be pre-filled with
-        # zeros, then, although we still mutate the data, we don't care about those
-        # mutations because we don't make any assumptions about the contents of the
-        # workspace buffer.
         for argname, arg in zip(argdefs, signature):
             if isinstance(arg, WorkspaceArg) and arg.zero_fill:
                 mutated_args.add(argname)
@@ -2960,31 +3123,44 @@ class TritonKernel(SIMDKernel):
                 sizearg, size_dtype=self.index_dtype
             )
             argdefs.append(f"{tree.prefix}numel")
-            # constexpr version causes issues, see
-            # https://github.com/pytorch/torchdynamo/pull/1362
-            # triton_meta["constants"][len(argdefs)] = V.graph.sizevars.size_hint(
-            #     tree.numel
-            # )
-            # argdefs.append(f"{tree.prefix}numel: tl.constexpr")
         triton_meta["configs"] = [config_of(signature)]
 
-        # Triton compiler includes equal_to_1 args into constants even
-        # when they are not constexpr. otherwise there may be a segfault
-        # during launching the Inductor-compiled Triton kernel.
-        # https://github.com/pytorch/pytorch/issues/120478#issuecomment-1962822307
-        # https://github.com/openai/triton/blob/231efe9ed2d200be0f69a07c298e4342b08efe3d/python/triton/runtime/jit.py#L384
         for arg_num in triton_meta["configs"][0].equal_to_1:  # type: ignore[index]
             triton_meta["constants"][arg_num] = 1  # type: ignore[index]
 
         self.triton_meta = triton_meta
 
+        inductor_meta['_has_RBLOCK'] = any('RBLOCK' in a for a in argdefs)
+        inductor_meta['block_args'] = {}
         for tree in self.range_trees:
-            if tree.prefix == "r" and self.persistent_reduction:
+            if tree.prefix == "r" and (self.persistent_reduction or not self.inside_reduction):
                 # RBLOCK for persistent_reduction is defined in codegen_static_numels
                 continue
-            if tree.tensor_dim is None:
-                continue
-            argdefs.append(f"{tree.prefix.upper()}BLOCK : tl.constexpr")
+            prefix, suffix = tree.name.split('index')
+            assert prefix == tree.prefix
+            numel = f"{tree.prefix}numel{suffix}"
+            inductor_meta['block_args'][numel] = tree.numel
+            if heuristics == 'blockreduction':
+                if block_meta := getattr(tree, 'block_meta', None):
+                    for ran9e in block_meta.ranges:
+                        if not ran9e.block.is_symbol:
+                            inductor_meta['block_args'][numel] = ceildiv(inductor_meta['block_args'][numel], ran9e.numel)
+                            continue
+                        argdefs.append(f"{ran9e.block}: tl.constexpr")
+                        if not tree.is_loop:
+                            argdefs.append(f"{ran9e.numel}: tl.constexpr")
+                            inductor_meta['block_args'][f"{ran9e.numel}"] = sympy_product(tree.var_ranges[var] for var in ran9e.var_list)
+            # NOTE: still keep XBLOCK as grid scalar
+            block = f"{tree.prefix.upper()}BLOCK{suffix}: tl.constexpr"
+            if block not in argdefs:
+                argdefs.append(block)
+
+        # for kernel fusion
+        for arg, numel in getattr(self.args, 'constexprs', {}).items():
+            inductor_meta['block_args'][arg] = numel
+            arg = f"{arg}: tl.constexpr"
+            if arg not in argdefs:
+                argdefs.append(arg)
 
         self.codegen_body()
 
@@ -3078,6 +3254,10 @@ class TritonKernel(SIMDKernel):
             if tree.prefix == "x" and self.no_x_dim:
                 code.writeline("XBLOCK: tl.constexpr = 1")
 
+        # Insert constexpr values at the start of kernel
+        for key, val in getattr(self, 'constexpr', {}).items():
+            code.writeline(f"{key}: tl.constexpr = {val}")
+
     def _get_grid_fn(self):
         return "grid"
 
@@ -3147,19 +3327,31 @@ class TritonKernel(SIMDKernel):
         return TritonCSEVariable(*args, **kwargs)
 
     def codegen_iteration_ranges_entry(self, entry: IterationRangesEntry):
+        """Entries are used as bases."""
         line = f"{entry.name} = {self.kexpr(self.rename_indexing(entry.expr))}"
         if entry.root.is_loop:
+            if buffer := getattr(entry.root, 'code_buffer', None):
+                buffer.indexing_code.writeline(line)
+                return
             self.indexing_code.writeline(line)
-        else:
-            # lift non-reduction stores outside loop
-            self.body.writeline(line)
+            return
+        if entry.root.prefix == 'r' and isinstance(entry.expr, sympy.Symbol):  # non-loop symbol -> one shot
+            convert = f".to({self.index_dtype})" if self.index_dtype != "tl.int32" else ""
+            code = self.body
+            if buffer_stack := getattr(self, '_buffer_stack', []):
+                code = buffer_stack[0].body
+            code.writeline(f"{entry.name} = tl.arange(0, {entry.length}){convert}")
+            return
+        # non-reduction indexing lifted outside loop
+        self.body.writeline(f"# {line}")
+        return
 
-    def iteration_ranges_ranges_code(self, entry):
-        assert entry.tensor_dim is not None
-        size = self.indexing_size_str(entry.tensor_dim)
+    def iteration_ranges_ranges_code(self, entry, block_size=''):
+        assert entry.tensor_dim is not None or entry.prefix == 'r'
         index_dtype = self.index_dtype
         convert = f".to({index_dtype})" if index_dtype != "tl.int32" else ""
-        return f"tl.arange(0, {entry.prefix.upper()}BLOCK){size}{convert}"
+        block_size = block_size or f"{entry.prefix.upper()}BLOCK{entry.name.split('index')[-1]}"
+        return f"tl.arange(0, {block_size}){convert}"
 
     def iteration_ranges_scalar_code(self, entry, value):
         index_dtype = self.index_dtype
@@ -3213,31 +3405,500 @@ class TritonKernel(SIMDKernel):
             if self._has_constant_mask(tree):
                 mask_vars.discard(f"{tree.prefix}mask")
 
-    def iteration_ranges_codegen_header(self, entry, code):
+    def iteration_ranges_codegen_header(
+        self,
+        entry: IterationRangesRoot,
+        code: IndentedBuffer,
+    ) -> None:
+        """
+        Extended to handle block_hint: PID partitioning, L2 cache optimization
+        for 2D tiles, and per-variable masks.
+        """
         x = entry.prefix
+        *_, suffix = entry.name.split('index')
         if entry.is_loop:
-            code.writeline(f"{entry.name} = {x}offset + {x}base")
+            code.writeline(f"{entry.name} = {x}offset{suffix} + {x}base{suffix}")
         elif entry.grid_dim is None:
             # no need to "{x}offset = "
             code.writeline(f"{entry.name} = {self.iteration_ranges_ranges_code(entry)}")
             code.writeline(f"{x}offset = 0")
         else:
-            if entry.tensor_dim is not None:
-                line = f"{x}offset + {self.iteration_ranges_ranges_code(entry)}"
-            else:
-                line = self.iteration_ranges_scalar_code(entry, f"{x}offset")
-            code.writelines(
-                [
-                    f"{x}offset = {self.iteration_ranges_get_pid(entry)} * {x.upper()}BLOCK",
-                    f"{entry.name} = {line}",
-                ]
-            )
+            pid = iteration_ranges_pid(entry)
+            code.writeline(f"{pid} = {self.iteration_ranges_get_pid(entry)}")
+            block_meta: RangeTreeExt = getattr(entry, 'block_meta', None)
+            if block_meta is None or len(block_meta.ranges) <= 1:
+                # Default 1D blocking or no block_meta
+                if block_meta is not None and block_meta.ranges[0].block == 1:  # no blocking
+                    code.writeline(f"{entry.name} = {pid}")
+                else:  # default 1D blocking
+                    xblock = f"{x.upper()}BLOCK"
+                    xoffset = f"{x}offset"
+                    code.writeline(f"{xoffset} = {pid} * {xblock}")
+                    if entry.tensor_dim is not None:
+                        xbase = f"{self.iteration_ranges_ranges_code(entry, block_size=xblock)}"
+                        code.writeline(f"{entry.name} = {xoffset} + {xbase}")
+                    else:
+                        code.writeline(f"{entry.name} = {self.iteration_ranges_scalar_code(entry, xoffset)}")
+                if block_meta is not None:
+                    for expr, node in entry.nodes.items():
+                        code.writeline(f"{node.name} = {self.kexpr(self.rename_indexing(expr))}")
+            else:  # pid partitioning
+                for i, ran9e in enumerate(reversed(block_meta.ranges)):
+                    if ran9e == block_meta.ranges[1] and (
+                        len(block_meta.ranges[0].var_list) == len(block_meta.ranges[1].var_list) == 1
+                        and block_meta.ranges[0].block != 1 and block_meta.ranges[1].block != 1
+                    ):
+                        # L2 cache optimized scheme
+                        group_m = "GROUP_SIZE"
+                        add_constexpr(self, group_m, 8)
+                        range1, range0 = ran9e, block_meta.ranges[0]
+                        pid1, pid0 = range1.pid, range0.pid
+                        code.writelines(['',
+                            f"{pid} = {pid} % ({sympy_product(block_meta.size[:2])})",
+                            f"width = {group_m} * {block_meta.size[0]}",
+                            f"group_id = {pid} // width",
+                            f"group_size = min({block_meta.size[1]} - group_id * {group_m}, {group_m})",
+                            f"{pid0} = ({pid} % width) // (group_size)",
+                            f"{pid1} = group_id * {group_m} + ({pid} % group_size)",
+                        '',])
+                        for ran9e in [range1, range0]:
+                            code.writeline(f"{ran9e.offset} = {self.kexpr(ran9e.pid * ran9e.block)}",)
+                            var = ran9e.var_list[0]
+                            if entry.tensor_dim is not None:
+                                xbase = f"{self.iteration_ranges_ranges_code(entry, block_size=ran9e.block)}"
+                                code.writeline(f"{var} = {ran9e.offset} + {xbase}")
+                            else:
+                                code.writeline(f"{var} = {self.iteration_ranges_scalar_code(entry, ran9e.offset)}")
+                        break
+
+                    if ran9e.block == 1:
+                        for var in ran9e.var_list:
+                            code.writeline(f"{var} = {self.kexpr(ModularIndexing(pid, ran9e.stride, entry.var_ranges[var]))}")
+                    else:
+                        code.writeline(f"{ran9e.pid} = {self.kexpr(ModularIndexing(pid, ran9e.stride, ran9e.numel))}")
+                        code.writeline(f"{ran9e.offset} = {self.kexpr(ran9e.pid * ran9e.block)}",)
+
+                        # lifted var def
+                        for var in ran9e.var_list:
+                            if entry.tensor_dim is not None:
+                                xbase = f"{self.iteration_ranges_ranges_code(entry, block_size=ran9e.block)}"
+                                code.writeline(f"{var} = {ran9e.offset} + {xbase}")
+                            else:
+                                code.writeline(f"{var} = {self.iteration_ranges_scalar_code(entry, ran9e.offset)}")
+            # const range
+            if one_shot_ranges := getattr(entry, 'one_shot', {}):
+                for var_size, var in one_shot_ranges.items():
+                    convert = f".to({self.index_dtype})" if self.index_dtype != "tl.int32" else ""
+                    code.writeline(f"{var} = tl.arange(0, {var_size}){convert}")
 
         if self._has_constant_mask(entry):
             sizes = self.dense_size_str()
-            code.writeline(f"{x}mask = tl.full({sizes}, True, tl.int1)")
+            code.writeline(f"{x}mask{suffix} = tl.full({sizes}, True, tl.int1)")
         else:
-            code.writeline(f"{x}mask = {entry.name} < {x}numel")
+            # per dim/var mask
+            if len(entry.var_list) > 1:
+                code.writelines([
+                    f"{x}mask{suffix}{var.name[1:]} = {var} < {entry.var_ranges[var]}"
+                    for var in entry.var_list
+                ])
+            else:  # only one var, no need of suffix
+                code.writeline(f"{x}mask{suffix} = {entry.name} < {entry.numel}")
+
+
+######
+# Block tiling and indexing helpers
+######
+
+
+def _simplify_modular_indexing(indexing):
+    def _visitor(*args):
+        x = args[0]
+        if (tree_node := V.kernel.range_tree_nodes.get(x)) is None:
+            return ModularIndexing(*args)
+        new_index = sympy_subs(ModularIndexing(*args), {x: tree_node.expr})
+        return sympy_subs(
+            new_index,
+            {
+                new_index: tree_node.root.lookup(
+                    new_index.args[1], new_index.args[2]
+                ).symbol()
+            },
+        )
+    return indexing.replace(ModularIndexing, _visitor)
+
+
+def _sort_var_list_by_stride(var_list: list[sympy.Symbol]) -> dict[int, list[sympy.Symbol]]:
+    stride_to_vars = collections.defaultdict(list)
+    for var in sorted(var_list, key=lambda var: V.kernel.range_tree_nodes[var].divisor):
+        stride_to_vars[V.kernel.range_tree_nodes[var].divisor].append(var)
+    return stride_to_vars
+
+
+class RangeTreeExt:
+    """Extends Inductor's "range tree" (IterationRangesRoot) for flexible, multi-dimensional tiling/blocking strategies.
+
+    Inductor linearizes/flattens multi-dimensional iteration space into a single, contiguous iteration space (e.g., an index space from 0 to M*N, iterated by a single block size).
+    High-performance Triton kernels require explicit, multi-dimensional blocking.
+
+    This class takes a single, flat iteration dimension from Inductor's IterationRangesRoot (aka range tree) and logically re-groups its constituent loop variables into multiple, independent "blocked ranges". This allows the code generator to treat a single logical loop as a set of nested, tiled loops.
+    """
+    @dataclasses.dataclass()
+    class BlockedRange:
+        """
+        Represents a logical, tiled dimension within a larger, linearized iteration space.
+
+        Inductor's scheduler often linearizes a multi-dimensional problem into a
+        1D iteration space. For example, a pointwise operation on a tensor of shape
+        `(M, N)` becomes a single loop over `M*N` elements, tiled by a single
+        block size, say `BLOCK_X`, then indexed by a single
+        variable `x` from `0` to `M*N - 1`. While simple, this approach doesn't map well to
+        the multi-dimensional nature of memory access patterns in backends like Triton.
+
+        `BlockedRange` helps reconstruct this multi-dimensional view. It allows us
+        to treat the iteration space as logically two-dimensional, with one dimension
+        of size `M` and another of size `N`,
+        tiled independently with block sizes `XBLOCK0` and `XBLOCK1` (then index by vars `x0` and `x1` respectively).
+
+        This provides two main benefits:
+        1.  **Flexibility**: A 2D tile of shape `(XBLOCK0, XBLOCK1)` is more
+            flexible and maps better to 2D data layouts than a 1D tile of
+            shape `(XBLOCK,)`.
+        2.  **Configurability**: The block sizes can be different and tuned independently to find
+            the optimal configuration for a given hardware architecture.
+
+        Conversely, contiguous dimensions can be grouped into a single logical
+        `BlockedRange`. For example, an iteration space with two contiguous
+        dimensions (e.g., indexed by `x0` and `x1`) can be treated as a single
+        linearized dimension (indexed by `x`) and tiled with a single block size
+        `XBLOCK`.
+        """
+        range_tree: IterationRangesRoot
+        meta: 'RangeTreeExt'
+        numel: sympy.Symbol | sympy.Integer
+        stride: sympy.Expr
+        var_list: list[sympy.Symbol] = dataclasses.field(default_factory=list)
+        suffix: str = ''
+
+        def __post_init__(self):
+            """
+            self.pid: A symbolic program ID, representing which block a particular GPU thread block is responsible for.
+            self.block: The symbolic size (e.g., XBLOCK, RBLOCK) of this range/dimension. This allows for auto-tuning.
+            self.offset: The starting offset for the current block (typically calculated as pid * block for grid dimensions).
+            self.base: The base for intra-block indexing, usually tl.arange(0, block).
+            """
+            self.pid = sympy_index_symbol(f"pid{self.suffix}")
+            if self.numel == 1:
+                assert len(self.var_list) == 1, f"{self.var_list} expect a single var"
+                one_shot = getattr(self.range_tree, 'one_shot')
+                size = 0
+                for size, var in one_shot.items():
+                    if var in self.var_list:
+                        break
+                assert size, f"{self.var_list} {one_shot}"
+                self.block = size  # tl.arange(0, dense_numel)
+                self.offset = self.pid  # pid * 1
+                self.base = sympy.Integer(0)  # 0 + tl.arange(0, dense_numel)
+                return
+            if self.numel.is_Integer:
+                self.block = sympy.Integer(1)  # tl.arange(0, 1)
+                self.offset = self.pid  # pid * 1
+                self.base = sympy.Integer(0)  # 0 + tl.arange(0, 1)
+                return
+            self.block = sympy.Symbol(f"{self.range_tree.prefix.upper()}BLOCK{self.suffix}", integer=True, positive=True)
+            self.offset = sympy_index_symbol(f"{self.range_tree.prefix}offset{self.suffix}")
+            self.base = sympy_index_symbol(f"{self.range_tree.prefix}base{self.suffix}")
+
+        def __hash__(self):
+            return hash(tuple(self.var_list))
+
+        @property
+        def dense_numel(self):
+            """
+            number of elements at this logical level
+            could be multiple vars where other vars covers across multiple ranges
+            """
+            stride_to_vars = _sort_var_list_by_stride(self.var_list)
+            return sympy_product([min(self.range_tree.var_ranges[var] for var in vars) for vars in stride_to_vars.values()])
+
+
+    def __init__(self, tree: IterationRangesRoot):
+        """
+        Initializes the RangeTreeExt by analyzing an IterationRangesRoot and
+        logically grouping its loop variables into multi-dimensional blocks
+        based on stride and optional blocking hints.
+
+        Args:
+            tree (IterationRangesRoot): The 1D iteration space to be blocked.
+        """
+        self.range_tree = tree
+        self.size: tuple[sympy.Symbol, ...]
+
+        # 1. Group loop variables by their stride.
+        var_list = tree.var_list
+        stride_to_vars = _sort_var_list_by_stride(var_list)
+        assert all(len(v) < 2 for v in stride_to_vars.values())
+
+        # 2. Process blocking hints provided by the scheduler.
+        hint = getattr(tree, 'block_hint', [])
+        if 0 < len(hint) < len(stride_to_vars):
+            hint = hint[:1] * (len(stride_to_vars) - len(hint)) + hint
+        self.hint = tuple(reversed(hint[-len(stride_to_vars):]))
+
+        # Identify unique block groups from the hints.
+        self.block_group = self.group(self.hint)
+
+        # 3. Set up utilities for generating unique names for blocks.
+        suffix = itertools.count()
+        block_suffix = collections.defaultdict(lambda: f"{next(suffix)}")
+        self.block_suffix = lambda b: block_suffix.get(b, '')
+
+        # 4. Create BlockedRange objects based on hints.
+        self.ranges: list[RangeTreeExt.BlockedRange] = []
+        processed_label = set()
+        if len(set(self.hint)) <= 1 and None not in self.hint:
+            # Simple case: No hint or a uniform hint for all dimensions.
+            block = self.BlockedRange(tree, self,
+                                      sympy.Symbol(f"{tree.prefix}numbl", integer=True, positive=True),
+                                      sympy.Integer(1), var_list)
+            self.ranges.append(block)
+            self.var_to_block = lambda _: block
+        else:
+            # Complex case: Multi-dimensional or non-uniform blocking.
+            var_to_block = {}
+            size = []
+            last = self.hint[0]
+            for (stride, vars), b in zip(stride_to_vars.items(), self.hint):
+                if b is None:
+                    range_size = min(tree.var_ranges[var] for var in vars)
+                    block = self.BlockedRange(tree, self, range_size, sympy_product(size), vars)
+                    self.ranges.append(block)
+                    for var in vars:
+                        var_to_block[var] = block
+                    size.append(range_size)
+                    continue
+                if b in processed_label:
+                    assert b == last, f"block hint must be consecutive labels {hint}; non-consecutive {b}"
+                    block = self.ranges[-1]
+                    block.var_list.extend(vars)
+                    for var in vars:
+                        var_to_block[var] = block
+                    continue
+                numel = sympy.Symbol(f"{tree.prefix}numbl{block_suffix[b]}", integer=True, positive=True)
+                block = self.BlockedRange(tree, self, numel, sympy_product(size), vars, block_suffix[b])
+                self.ranges.append(block)
+                for var in vars:
+                    var_to_block[var] = block
+                size.append(numel)
+                processed_label.add(b)
+            self.var_to_block = lambda v: var_to_block[v]
+            self.size = tuple(size)
+
+        # 5. Create helper mappings for easy access during codegen.
+        self._var_to_hint = {var: b for var, b in zip(var_list, self.hint)}
+        self.var_to_suffix = lambda var: self.block_suffix(self._var_to_hint.get(var, None))
+
+
+    @staticmethod
+    def group(hint: Sequence) -> Sequence:
+        if not hint:
+            return []
+        grouped = []
+        last = hint[0]
+        for h in hint:
+            if h in grouped:
+                continue
+            if h is not None:
+                grouped.append(h)
+            last = h
+        return grouped
+
+    def insert_range(self, i, *, numel, stride, var_list, suffix=''):
+        self.ranges.insert(i, self.BlockedRange(self.range_tree, self,
+                                                numel=numel, stride=stride, var_list=var_list, suffix=suffix))
+
+
+    def triton_tensor_ndim(self) -> int:
+        """number of blocked dimensions"""
+        if self.range_tree.tensor_dim is None:
+            return 0
+        return sum(1 for r in self.ranges if r.numel != 1 and r.block != 1)
+
+    def dense_size_list(self) -> list[str]:
+        return [f"{r.block}" for r in self.ranges if r.block != 1]
+
+
+class IndexingVarOrder:
+    """
+    order of vars represents the memory layout.
+
+    # var name prefix (f"{prefix}{n}")
+    - i: Loop IR pointwise indexing vars. The prefix is defined as `SymT.INDEX` in `torch.utils._sympy.symbol`.
+        `Loop` or subclass IR calls `self.inner_fn_args` -> `self._index` that constructs the vars.
+    - r: Loop IR reduction indexing vars. Similar but `SymT.RINDEX`.
+    - d: `extract_read_writes` from `torch._inductor.dependencies` uses "d" as prefix for IR node execution.
+    - z: `prefix="z"` when calling `dependencies.index_vars_no_squeeze` from `ComputedBuffer.simplify_and_reorder`.
+        It has nothing to do with the z grid dimension here. Rather, it's used for retrace the loop body with simplification and reordering applied.
+    - q: `prefix="q"` when calling `dependencies.index_vars_squeeze` from `ComputedBuffer.get_default_sizes_body`.
+    """
+    _index_order = {}
+
+    @classmethod
+    def add(cls, expr: sympy.Expr, ordered_vars: Sequence):
+        vars = OrderedSet()
+        for v in ordered_vars:
+            if v.is_Integer:
+                continue
+            if not expr.has(v):
+                continue
+            if not v.is_Symbol:
+                if isinstance(v, ModularIndexing):
+                    v = v.args[0]
+                elif len(v.free_symbols) == 1:
+                    v = next(iter(v.free_symbols))
+                else:
+                    # expression from induction variable elimination
+                    assert isinstance(v, sympy.Add), v
+                    coef = v.as_coefficients_dict()
+                    for var, coeff in sorted(coef.items(), key=lambda item: item[1]):
+                      vars.add(var)
+                    continue
+            vars.add(v)
+        cls._index_order[expr] = tuple(vars)
+
+    @classmethod
+    def update(cls, expr, new_expr, replacements={}):
+        if expr not in cls._index_order:
+            return False
+        replaced_vars = [(replacements[v] if v in replacements else v) for v in cls._index_order[expr]]
+        cls.add(new_expr, replaced_vars)
+        return True
+
+    @classmethod
+    def get(cls, expr):
+        return cls._index_order.get(expr)
+
+
+def _is_one_shot(var: sympy.Symbol, kernel) -> bool:
+    return kernel.range_tree_nodes[var].expr is var
+
+
+def add_constexpr(self, key, value) -> None:
+    constexpr = getattr(self, 'constexpr', {})
+    if not constexpr:
+        setattr(self, 'constexpr', {key: value})
+        return
+    constexpr[key] = value
+
+
+def iteration_ranges_pid(entry: IterationRangesRoot):
+    self = entry.kernel
+    grid_ndim = sum(1 for tree in self.range_trees if tree.grid_dim is not None)
+    return sympy_index_symbol(f"{entry.prefix if grid_ndim > 1 else ''}pid")
+
+
+def get_variable_to_block_dim_map(self, index: sympy.Expr) -> dict[sympy.Symbol, int]:
+    """
+    Maps index variables to their logical block dimension for N-dimensional tiling.
+
+    In Inductor, a multi-dimensional iteration space is often flattened into a
+    single loop. This function reverse-engineers the multi-dimensional structure
+    from a flattened `index` expression. It analyzes how each symbolic variable
+    (e.g., `x0`, `x1`, `r0`) contributes to the final index and assigns it to a
+    logical "block dimension" (0, 1, 2, ...).
+
+    This mapping is crucial for generating correctly-shaped, N-dimensional masks
+    and indexing expressions in Triton.
+    """
+    # index vars in order of dimension
+    index_vars: tuple[sympy.Symbol]
+    if isinstance(index, sympy.Symbol) or not index.args:  # singleton
+        index_vars = (index,)
+    elif vars := IndexingVarOrder.get(index):
+        index_vars = tuple(reversed(vars))
+        # add simplified index as key
+        simplified = self.simplify_indexing(index)
+        if index != simplified:
+            IndexingVarOrder.add(simplified, vars)
+    else:
+        index = _simplify_subexpression(self, index)
+        assert all(len(arg.free_symbols) <= 1 for arg in index.args), f"{[arg.free_symbols for arg in index.args]}"
+        index_vars = tuple(var for arg in index.args for var in arg.free_symbols)
+
+    dim = itertools.count()
+    _blocked_range_order = dict()
+    var_to_blocked_dim = dict()
+
+    for i, var in enumerate(index_vars):
+        if var in var_to_blocked_dim:  # Already processed
+            continue
+        if _is_one_shot(var, self):
+            var_to_blocked_dim[var] = next(dim)
+            continue
+
+        # Get the extended range tree representation
+        tree = self.range_tree_nodes[var].root
+        treex: RangeTreeExt = getattr(tree, 'block_meta', None)
+
+        if not treex:
+            var_to_blocked_dim[var] = next(dim)
+        else:
+            ran9e: RangeTreeExt.BlockedRange = treex.var_to_block(var)
+            if ran9e.block == 1:
+                continue
+            if ran9e not in _blocked_range_order:
+                _blocked_range_order[ran9e] = next(dim)
+            var_to_blocked_dim[var] = _blocked_range_order[ran9e]
+    return var_to_blocked_dim
+
+
+def _simplify_subexpression(self, index: sympy.Expr):
+    expr = self.simplify_indexing(index)
+    if not expr.has(FloorDiv) and not expr.has(ModularIndexing):
+        return expr
+
+    var_ranges = {k: v for k, v in self.var_ranges().items() if isinstance(k, sympy.Add)}
+    if not var_ranges:
+        return expr
+
+    def remove_zero_terms(base, divisor):
+        for v in var_ranges:
+            if base.has(v):
+                rest = sympy.Wild("_rest", exclude=[v])
+                m = base.match(v + rest)
+                if m and not m[rest].has(v):
+                    gcd = sympy.gcd(m[rest], divisor)
+                    if gcd == divisor:
+                        if var_ranges[v] <= divisor:
+                            base = m[rest]
+        return base
+
+    def visit_indexing_div(base, divisor):
+        return FloorDiv(remove_zero_terms(base, divisor), divisor)
+
+    def visit_modular_indexing(base, divisor, modulus):
+        base = remove_zero_terms(base, divisor)
+        return ModularIndexing(base, divisor, modulus)
+
+    if expr.has(ModularIndexing):
+        expr = expr.replace(
+            ModularIndexing(
+                sympy.Wild("base", integer=True),
+                sympy.Wild("divisor", integer=True),
+                sympy.Wild("modulus", integer=True),
+            ),
+            visit_modular_indexing,
+        )
+
+    if expr.has(FloorDiv):
+        expr = expr.replace(
+            FloorDiv(
+                sympy.Wild("base", integer=True),
+                sympy.Wild("divisor", integer=True),
+            ),
+            visit_indexing_div,
+        )
+
+    return expr
 
 
 class TritonScheduling(SIMDScheduling):

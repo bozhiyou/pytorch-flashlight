@@ -872,9 +872,18 @@ class SimplifyIndexing(V.WrapperHandler):  # type: ignore[name-defined]
     def __init__(self, inner, var_ranges: VarRanges) -> None:
         super().__init__(inner)
         self.name = "SimplifyIndexing"
-        self._simplify: Callable[
+        _base_simplify: Callable[
             [Expr], Expr
         ] = lambda index: V.graph.sizevars.simplify_with_ranges(index, var_ranges)
+
+        def _simplify_with_order_trace(index):
+            result = _base_simplify(index)
+            if result != index:
+                from .codegen.triton import IndexingVarOrder
+                IndexingVarOrder.update(index, result)
+            return result
+
+        self._simplify = _simplify_with_order_trace
 
     def load(self, name: str, index: sympy.Expr):
         return self._inner.load(name, self._simplify(index))

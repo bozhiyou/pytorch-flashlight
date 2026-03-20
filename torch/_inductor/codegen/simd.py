@@ -1410,9 +1410,15 @@ class SIMDScheduling(BaseScheduling):
         self.scheduler.free_buffers()
 
     def codegen_node_schedule_with_kernel(self, node_schedule, kernel):
+        """
+        Two-pass codegen: collect indexing first, then codegen.
+        Uses set_current_node context manager and induction variable elimination.
+        """
         def current_reduction_nodes(nodes):
             return itertools.takewhile(lambda n: n is not DisableReduction, nodes)
 
+        fusion_log = logging.getLogger(__name__)
+        fusion_log.debug(f"codegen for {node_schedule}")
         with kernel:
             stack = contextlib.ExitStack()
             kernel.set_last_usage(current_reduction_nodes(node_schedule))
@@ -1425,13 +1431,15 @@ class SIMDScheduling(BaseScheduling):
                 elif node is EnableReduction:
                     stack.close()
                 else:
-                    node.decide_inplace_update()
-                    index_vars = kernel.split_and_set_ranges(node.get_ranges())
-                    all_indexing.update(
-                        dict.fromkeys(
-                            node._body.indexing_from_args(index_vars).values()
+                    with kernel.set_current_node(node):
+                        node.decide_inplace_update()
+                        index_vars = kernel.split_and_set_ranges(node.get_ranges())
+                        assert len(index_vars) == len(node.get_ranges())
+                        all_indexing.update(
+                            dict.fromkeys(
+                                indexing for indexing in node._body.indexing_from_args(index_vars).values()
+                            )
                         )
-                    )
 
             kernel.finalize_indexing(all_indexing.keys())
 
@@ -1443,10 +1451,11 @@ class SIMDScheduling(BaseScheduling):
                     stack.close()
                     kernel.set_last_usage(current_reduction_nodes(node_schedule[i:]))
                 else:
-                    # TODO - use split ranges ?
-                    indexing_dtype_strength_reduction(node._body)
-                    index_vars = kernel.split_and_set_ranges(node.get_ranges())
-                    node.codegen(index_vars)
+                    with kernel.set_current_node(node):
+                        # TODO - use split ranges ?
+                        indexing_dtype_strength_reduction(node._body)
+                        index_vars = kernel.split_and_set_ranges(node.get_ranges())
+                        node.codegen(index_vars)
 
     def codegen_template(
         self, template_node, epilogue_nodes, only_gen_src_code=False

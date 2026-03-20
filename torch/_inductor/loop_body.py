@@ -357,16 +357,21 @@ class LoopBody:
         return self.indexing[name]
 
     def indexing_from_args(self, indices):
+        """Extended to track original index order for N-dimensional tiling."""
         index = [*itertools.chain.from_iterable(indices)]
-        assert len(index) == len(self.var_ranges), (index, self.var_ranges)
+        vars = [v for v in itertools.chain.from_iterable(self.vars) if v.is_Symbol]
+        assert len(index) == len(vars), (index, self.vars)
         assert all(
-            v not in self.var_ranges for v in index
-        ), f"{self.var_ranges=}, {indices=}"
-        replacements = dict(zip(self.var_ranges.keys(), index))
-        return {
-            name: sympy_subs(expr, replacements)
-            for name, expr in self.indexing_exprs.items()
-        }
+            v not in vars for v in index
+        ), f"same var does not need to replace: {self.var_ranges=}, {indices=}"
+        replacements = dict(zip(vars, index))
+        indexing = {}
+        for name, expr in self.indexing_exprs.items():
+            sub = sympy_subs(expr, replacements)
+            indexing[name] = sub
+            from .codegen.triton import IndexingVarOrder
+            IndexingVarOrder.update(expr, sub, replacements)
+        return indexing
 
     def __call__(self, *indices):
         self.indexing = self.indexing_from_args(indices)
