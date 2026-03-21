@@ -53,6 +53,18 @@ class CUDACombinedScheduling(BaseScheduling):
                 )  # always False at the moment
         return self._triton_scheduling.can_fuse_horizontal(node1, node2)
 
+    def fuse(self, node1, node2):
+        from .dependent_reduction import ReductionDependency
+
+        if node1.is_foreach() or node2.is_foreach():
+            return super().fuse(node1, node2)
+        if node1.is_reduction() or node2.is_reduction():
+            for m in node1.get_nodes():
+                for n in node2.get_nodes():
+                    if m.is_reduction() and n.is_reduction() and (m, n) in ReductionDependency.reduction_glue_functions:
+                        ReductionDependency.reduction_glue_functions[m, n]()
+        return FusedSchedulerNode.fuse(node1, node2)
+
     def group_fn(self, sizes):
         return self._triton_scheduling.group_fn(sizes)
 

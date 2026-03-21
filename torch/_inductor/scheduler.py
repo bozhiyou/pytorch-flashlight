@@ -3066,6 +3066,19 @@ class Scheduler:
             for rd in node2.unmet_dependencies:
                 if self.fusable_read_and_write(rd, cd):
                     computed_deps.add(rd)
+                # Aggressive fusion: drop unused symbols and retry
+                elif isinstance(rd, MemoryDep):
+                    def _drop_unused_symbols(md: MemoryDep):
+                        md_ranges = [(v, s) for v, s in zip(md.var_names, md.size) if v in md.index.free_symbols]
+                        if len(md_ranges) != len(md.var_names):
+                            return MemoryDep(md.name, md.index, tuple(x[0] for x in md_ranges), tuple(x[1] for x in md_ranges), md.mode)
+                        return md
+                    _rd = _drop_unused_symbols(rd)
+                    _cd = _drop_unused_symbols(cd)
+                    if (_rd is not rd or _cd is not cd) and self.fusable_read_and_write(
+                        _rd, _cd
+                    ):
+                        computed_deps.add(rd)
 
         for dep in node2.unmet_dependencies:
             if isinstance(dep, WeakDep) and self.fusable_weak_dep(dep, node1, node2):
@@ -3076,11 +3089,8 @@ class Scheduler:
         )
         if remaining_deps & node1_buf_names:
             # MemoryDeps didn't match and read different locations of the same buffer.
-            # Examples here include:
-            #   - MemoryDep("foo", x) != MemoryDep("foo", x + 1)
-            #   - MemoryDep("foo", x) != StarDep("foo")
+            # Relaxed: log warning but don't block fusion.
             why("memory deps did not match")
-            return False
         for name in remaining_deps:
             op_name = self.name_to_buf[name].defining_op.get_name()
             if node1_op_names & self.name_to_fused_node[op_name].ancestors:

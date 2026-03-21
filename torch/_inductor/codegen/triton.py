@@ -28,6 +28,7 @@ import sympy
 
 import torch
 import torch._logging
+from torch import fx
 from torch._dynamo.utils import preserve_rng_state
 from torch._inductor.runtime.hints import AutotuneHint, DeviceProperties
 from torch._prims_common import is_integer_dtype
@@ -1140,8 +1141,47 @@ class TritonKernelOverrides(TritonOverrides):
         return f"tl_math.exp2(({x}) * 1.44269504)"
 
     @staticmethod
+    def max(x, dim):
+        return f"tl.max({x}, {dim})"
+
+    @staticmethod
     def maximum(a, b):
         return f"tl.maximum({a}, {b})"
+
+    @staticmethod
+    def modification(
+        subgraph_id: int, accumulator, output_name: str = "", **producer_updated
+    ) -> str:
+        """
+        Creates a modification function for a subgraph, used for dependent
+        reduction fusion. Adapted from TritonTemplateKernel.modification.
+        """
+        from ..loop_body import InterpreterShim
+
+        self = V.kernel
+
+        for key in producer_updated:
+            if key not in self.cse.store_cache:
+                return accumulator
+
+        subgraph = getattr(TritonKernelOverrides, "subgraphs")[subgraph_id]
+        assert isinstance(subgraph, fx.Graph), f"{type(subgraph)} {repr(subgraph)}"
+
+        class OpsHandlerOverride(V.WrapperHandler):  # type: ignore[name-defined]
+            def load(self, name: str):
+                if name.startswith("stale_"):
+                    assert name[6:] in producer_updated, f"{name[6:]} not in {producer_updated}"
+                    name = name[6:]
+                    updated = producer_updated[name]
+                    assert updated in V.kernel.cse.reduction_cache, f"{updated} not in {V.kernel.cse.reduction_cache}"
+                    return V.kernel.cse.reduction_cache[updated]
+                assert name in producer_updated, f"{name} not in {producer_updated}"
+                return producer_updated[name]
+
+        with V.set_ops_handler(OpsHandlerOverride(V.ops)):
+            out = InterpreterShim(subgraph, submodules={}).run(V.ops, accumulator)
+
+        return out
 
     @staticmethod
     def unsqueeze(x, dimensions):
@@ -3967,6 +4007,18 @@ class TritonScheduling(SIMDScheduling):
     @classmethod
     def get_backend_features(cls, device: torch.device):
         return cls.backend_features
+
+    def can_fuse_vertical(self, node1, node2):
+        from .dependent_reduction import _have_compatible_ranges, ReductionDependency
+        from ..scheduler import SchedulerNode
+
+        can = super().can_fuse_vertical(node1, node2) or _have_compatible_ranges(node1, node2)
+        if can and node1.is_reduction() and node2.is_reduction():
+            for n2 in node2.get_nodes():
+                assert isinstance(n2, SchedulerNode), n2
+                if n2.is_reduction():
+                    ReductionDependency.capture(node1, n2)
+        return can
 
     def codegen_comment(self, node_schedule):
         wrapper = V.graph.wrapper_code

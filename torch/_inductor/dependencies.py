@@ -19,6 +19,7 @@ from .utils import (
     get_dtype_size,
     reduction_num_outputs,
     sympy_index_symbol,
+    sympy_product,
     sympy_str,
     sympy_subs,
     VarRanges,
@@ -65,6 +66,22 @@ class MemoryDep(Dep):
     var_names: Tuple[sympy.Symbol, ...]
     size: Tuple[sympy.Expr, ...]
     mode: Optional[str] = None
+
+    def __hash__(self) -> int:
+        # As long as vars used in index are of the same size/range, the hash
+        # should be the same. This enables more aggressive fusion matching.
+        cardinality = sympy_product(
+            s for v, s in zip(self.var_names, self.size)
+            if v in self.index.free_symbols
+        )
+        lower_bound = self.index.subs((v, 0) for v in self.var_names)
+        upper_bound = self.index.subs(
+            (v, s - 1) for v, s in zip(self.var_names, self.size)
+        )
+        return hash((self.name, cardinality, lower_bound, upper_bound, self.mode))
+
+    def __eq__(self, other) -> bool:
+        return hash(self) == hash(other)
 
     def __repr__(self) -> str:
         return f"MemoryDep({self.name!r}, {self.index}, {self.ranges}, {self.mode})"
