@@ -488,6 +488,7 @@ def make_pointwise(
     override_fn_when_gpu_float64=None,
     allow_alpha=False,
     triton_fallback=None,
+    pointwise_cls=None,
 ):
     def inner(*inputs: List[TensorBox], alpha=None):
         if triton_fallback is not None and any(map(is_triton, inputs)):
@@ -560,7 +561,8 @@ def make_pointwise(
 
         device = override_device or device
 
-        return Pointwise.create(
+        cls = pointwise_cls or Pointwise
+        return cls.create(
             device=device,
             dtype=dtype,
             inner_fn=inner_fn,
@@ -826,9 +828,11 @@ def where(cond, a, b):
     for i in range(len(args)):
         if isinstance(args[i], ir.Constant):
             args[i] = ExpandView.create(args[i], list(args[indices[0]].get_size()))
-    return make_pointwise(fn, override_return_dtype=dtype)(
+    result = make_pointwise(fn, override_return_dtype=dtype, pointwise_cls=ir.ConditionalPointwise)(
         args[0], to_dtype(args[1], dtype), to_dtype(args[2], dtype)
     )
+    result.realize()
+    return result
 
 
 @register_lowering(aten.broadcast_tensors, broadcast=False, type_promotion_kind=None)

@@ -649,6 +649,15 @@ class Pointwise(Loops):
 
 
 @dataclasses.dataclass
+class ConditionalPointwise(Pointwise):
+    """A Pointwise node for conditional operations (e.g., torch.where).
+    Uses the same make_loader and store_output as Pointwise but provides
+    a distinct type for the scheduler to identify sparsity-aware ops.
+    """
+    pass
+
+
+@dataclasses.dataclass
 class Scatter(Pointwise):
     output_indexer: Callable[[List[Expr]], Expr]
     scatter_mode: Optional[str] = None
